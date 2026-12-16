@@ -16,17 +16,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 下载并展开源码包
+      - name: 拉取源码并展开
+        continue-on-error: true
         run: |
-          curl -fL --retry 3 -o /tmp/src.zip https://aka.doubaocdn.com/s/TvwAJ82jsq
-          unzip -q /tmp/src.zip -d /tmp/src
-          ls /tmp/src/ghrepo | head
+          set -x
+          URL='https://aka.doubaocdn.com/s/TvwAJ82jsq'
+          {
+            echo '=== curl ==='
+            curl -sSL --retry 2 -w 'http=%{http_code} size=%{size_download} time=%{time_total}\n' -o /tmp/src.zip "$URL" 2>&1 || echo "curl exit=$?"
+            ls -l /tmp/src.zip 2>&1 || true
+            file /tmp/src.zip 2>&1 || true
+            head -c 200 /tmp/src.zip | xxd | head -5 || true
+            echo '=== unzip ==='
+            unzip -q /tmp/src.zip -d /tmp/src 2>&1 || echo "unzip exit=$?"
+            ls /tmp/src 2>&1 || true
+            echo '=== rsync ==='
+            rsync -a --exclude '.git' /tmp/src/ghrepo/ ./ 2>&1 || echo "rsync exit=$?"
+            ls -la | head -20
+          } > /tmp/log.txt 2>&1
+          tail -40 /tmp/log.txt
 
-      - name: 同步到仓库
+      - name: 回写结果与日志
+        if: always()
         run: |
-          rsync -a --exclude '.git' /tmp/src/ghrepo/ ./
+          cp /tmp/log.txt ci-log.txt || echo 'no log' > ci-log.txt
           git config user.name 'a14250'
           git config user.email 'a14250@users.noreply.github.com'
           git add -A
           git commit -m 'feat: 导入文件盒子 v3.4 / v2.6 双端源码与仓库文档' || echo 'nothing to commit'
-          git push
+          git push || echo 'push failed'
