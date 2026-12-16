@@ -17,31 +17,24 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: 拉取源码并展开
-        continue-on-error: true
         run: |
-          set -x
+          set -euxo pipefail
           URL='https://aka.doubaocdn.com/s/TvwAJ82jsq'
-          {
-            echo '=== curl ==='
-            curl -sSL --retry 2 -w 'http=%{http_code} size=%{size_download} time=%{time_total}\n' -o /tmp/src.zip "$URL" 2>&1 || echo "curl exit=$?"
-            ls -l /tmp/src.zip 2>&1 || true
-            file /tmp/src.zip 2>&1 || true
-            head -c 200 /tmp/src.zip | xxd | head -5 || true
-            echo '=== unzip ==='
-            unzip -q /tmp/src.zip -d /tmp/src 2>&1 || echo "unzip exit=$?"
-            ls /tmp/src 2>&1 || true
-            echo '=== rsync ==='
-            rsync -a --exclude '.git' /tmp/src/ghrepo/ ./ 2>&1 || echo "rsync exit=$?"
-            ls -la | head -20
-          } > /tmp/log.txt 2>&1
-          tail -40 /tmp/log.txt
+          curl -fSL --retry 2 -w 'http=%{http_code} size=%{size_download}\n' -o /tmp/src.zip "$URL"
+          ls -l /tmp/src.zip
+          file /tmp/src.zip
+          unzip -q /tmp/src.zip -d /tmp/src
+          ls /tmp/src/ghrepo | head -20
+          rsync -a --exclude '.git' /tmp/src/ghrepo/ ./
+          ls -la | head -20
 
-      - name: 回写结果与日志
-        if: always()
+      - name: 提交并推送
         run: |
-          cp /tmp/log.txt ci-log.txt || echo 'no log' > ci-log.txt
+          set -euxo pipefail
           git config user.name 'a14250'
           git config user.email 'a14250@users.noreply.github.com'
           git add -A
           git commit -m 'feat: 导入文件盒子 v3.4 / v2.6 双端源码与仓库文档' || echo 'nothing to commit'
-          git push || echo 'push failed'
+          git log --oneline -2
+          git remote -v
+          git push origin HEAD:main
