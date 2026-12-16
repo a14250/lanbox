@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   sync:
@@ -20,13 +21,11 @@ jobs:
         run: |
           set -euxo pipefail
           URL='https://aka.doubaocdn.com/s/TvwAJ82jsq'
-          curl -fSL --retry 2 -w 'http=%{http_code} size=%{size_download}\n' -o /tmp/src.zip "$URL"
+          curl -fSL --retry 2 -o /tmp/src.zip "$URL"
           ls -l /tmp/src.zip
-          file /tmp/src.zip
           unzip -q /tmp/src.zip -d /tmp/src
-          ls /tmp/src/ghrepo | head -20
-          rsync -a --exclude '.git' /tmp/src/ghrepo/ ./
-          ls -la | head -20
+          rsync -a --exclude '.git' --exclude '.github/workflows' /tmp/src/ghrepo/ ./
+          git status --short | head -80
 
       - name: 提交并推送
         run: |
@@ -34,7 +33,5 @@ jobs:
           git config user.name 'a14250'
           git config user.email 'a14250@users.noreply.github.com'
           git add -A
-          git commit -m 'feat: 导入文件盒子 v3.4 / v2.6 双端源码与仓库文档' || echo 'nothing to commit'
-          git log --oneline -2
-          git remote -v
+          git commit -m 'feat: 导入文件盒子 v3.4 / v2.6 双端源码与仓库文档'
           git push origin HEAD:main
