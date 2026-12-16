@@ -1,0 +1,71 @@
+name: release
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.release-trigger'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载产物并校验
+        run: |
+          set -euxo pipefail
+          mkdir -p dist
+          curl -fSL -o "dist/文件盒子-v3.4-Windows免安装版.zip" "https://aka.doubaocdn.com/s/BBoO8lCHen"
+          curl -fSL -o "dist/文件盒子-v2.6.apk" "https://aka.doubaocdn.com/s/VFRa8xf4gO"
+          curl -fSL -o "dist/文件盒子-Windows源码-v3.4.zip" "https://aka.doubaocdn.com/s/xJLTVUSzDW"
+          curl -fSL -o "dist/文件盒子-源码-v2.6.zip" "https://aka.doubaocdn.com/s/278ZxWrsVm"
+          sha256sum dist/*
+          echo "971d6a5280db5cd0e23f4ec42dfd05f2f3f01a140ee68a255a0139f10145674c  dist/文件盒子-v3.4-Windows免安装版.zip" | sha256sum -c -
+          echo "c905443727c995630fb00c3c5fac9b685ea85e84f45d4618ad3c543371b254bb  dist/文件盒子-v2.6.apk" | sha256sum -c -
+
+      - name: 发布 Windows v3.4
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create windows-v3.4 \
+            "dist/文件盒子-v3.4-Windows免安装版.zip" \
+            "dist/文件盒子-Windows源码-v3.4.zip" \
+            --title "文件盒子 Windows v3.4" \
+            --notes "Windows 桌面端 v3.4（免安装，解压即用，需 Windows 10 / 11）。
+
+          ### 本次更新
+
+          - 修复「我的共享」右栏运行状态区域整体左对齐错位（复制地址 / 复制公网地址 不再缩进）
+          - 传输记录持久保存：关闭后重开记录仍在，未完成任务转为「已暂停」，可继续断点续传
+          - 目录浏览支持多选 / 全选，可批量下载（选一次目标文件夹全部落盘）、批量删除（一次确认、逐项执行、失败项单独列出）
+          - 界面细节按 Apple Design 调整：按钮按下即时反馈、短时回弹，顶栏三段式布局
+
+          ### 校验
+
+          \`文件盒子-v3.4-Windows免安装版.zip\` SHA-256：\`971d6a5280db5cd0e23f4ec42dfd05f2f3f01a140ee68a255a0139f10145674c\`"
+
+      - name: 发布 Android v2.6
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create android-v2.6 \
+            "dist/文件盒子-v2.6.apk" \
+            "dist/文件盒子-源码-v2.6.zip" \
+            --title "文件盒子 Android v2.6" \
+            --notes "Android 端 v2.6（minSdk 31，Android 12 及以上）。
+
+          ### 本次更新
+
+          - 传输记录持久保存：退出后重开记录仍在，未完成任务转为「已暂停」，可继续断点续传
+          - 修复「打开目录」不跳文件管理器：多级兜底（FileProvider → ACTION_VIEW → ACTION_OPEN_DOCUMENT），Manifest 补 \`<queries>\`
+          - 目录浏览支持多选 / 全选，批量下载与批量删除
+          - 界面对齐与按压反馈按 Apple Design 统一（90ms 按下 / 220ms 回弹）
+
+          ### 校验
+
+          \`文件盒子-v2.6.apk\` SHA-256：\`c905443727c995630fb00c3c5fac9b685ea85e84f45d4618ad3c543371b254bb\`"
