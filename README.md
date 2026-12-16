@@ -3,6 +3,7 @@
 一个跑在 Windows 和 Android 上的局域网文件互传工具：**既是 FTP / FTPS / SMB 客户端，也能把自己设备上的文件夹共享给同一网络里的手机、电视、电脑**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![build](https://github.com/a14250/lanbox/actions/workflows/build.yml/badge.svg)](https://github.com/a14250/lanbox/actions/workflows/build.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-2ea44f)
 ![Kotlin](https://img.shields.io/badge/Kotlin-1.9.24-7F52FF)
 
