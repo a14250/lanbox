@@ -1,0 +1,78 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+// 读取本地签名配置（不存在时构建出的是未签名包）
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+def hasKeystore = keystorePropsFile.exists()
+
+android {
+    namespace 'com.lanbox.fileshare'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.lanbox.fileshare"
+        minSdk 31
+        targetSdk 34
+        versionCode 10
+        versionName "2.6"
+    }
+
+    signingConfigs {
+        release {
+            // 签名信息只放本地 keystore.properties（已 gitignore），不要提交到仓库
+            if (hasKeystore) {
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (hasKeystore) signingConfig signingConfigs.release
+        }
+        debug {
+            if (hasKeystore) signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    buildFeatures { compose true }
+    composeOptions { kotlinCompilerExtensionVersion '1.5.14' }
+    packagingOptions {
+        resources.excludes += ['META-INF/DEPENDENCIES', 'META-INF/LICENSE', 'META-INF/LICENSE.txt',
+                                'META-INF/NOTICE', 'META-INF/NOTICE.txt', 'META-INF/*.kotlin_module',
+                                'META-INF/versions/9/OSGI-INF/MANIFEST.MF', 'META-INF/INDEX.LIST',
+                                'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA']
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'androidx.activity:activity-compose:1.9.0'
+    implementation platform('androidx.compose:compose-bom:2024.06.00')
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+
+    // FTP / FTPS 客户端 + 内置 FTP 服务端的 TLS
+    implementation 'commons-net:commons-net:3.9.0'
+    // SMB2 / SMB3 客户端（含 NTLM 认证与加密通道）
+    implementation 'com.hierynomus:smbj:0.13.0'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.78'
+    implementation 'org.bouncycastle:bcpkix-jdk18on:1.78'
+}
