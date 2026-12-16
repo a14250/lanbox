@@ -1,0 +1,32 @@
+name: import-source
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.trigger-import'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载并展开源码包
+        run: |
+          curl -fL --retry 3 -o /tmp/src.zip https://aka.doubaocdn.com/s/TvwAJ82jsq
+          unzip -q /tmp/src.zip -d /tmp/src
+          ls /tmp/src/ghrepo | head
+
+      - name: 同步到仓库
+        run: |
+          rsync -a --exclude '.git' /tmp/src/ghrepo/ ./
+          git config user.name 'a14250'
+          git config user.email 'a14250@users.noreply.github.com'
+          git add -A
+          git commit -m 'feat: 导入文件盒子 v3.4 / v2.6 双端源码与仓库文档' || echo 'nothing to commit'
+          git push
