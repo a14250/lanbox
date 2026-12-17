@@ -1,0 +1,37 @@
+name: screenshots
+
+# 只在需要更新界面截图时手动触发（或改动本文件时间接触发）。
+on:
+  push:
+    paths:
+      - '.github/workflows/screenshots.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载界面截图到 docs/screenshots
+        run: |
+          set -e
+          mkdir -p docs/screenshots
+          fetch() { curl -fsSL --max-time 60 --retry 2 -A 'lanbox-ci' "$1" -o "$2"; }
+          fetch "https://aka.doubaocdn.com/s/9V7AgSpHbW" docs/screenshots/windows-share.png
+          fetch "https://aka.doubaocdn.com/s/JpAVWCUyDz" docs/screenshots/android-add-server.png
+          fetch "https://aka.doubaocdn.com/s/JYxGbed1gD" docs/screenshots/android-share.png
+          file docs/screenshots/*.png
+          du -h docs/screenshots/*.png
+
+      - name: 提交回仓库
+        run: |
+          git config user.name "lanbox-bot"
+          git config user.email "lanbox-bot@users.noreply.github.com"
+          git add docs/screenshots
+          if git diff --cached --quiet; then echo "截图无变化，跳过提交"; exit 0; fi
+          git commit -m "docs: 更新界面截图 (Windows v3.4 / Android v2.6)"
+          git push
