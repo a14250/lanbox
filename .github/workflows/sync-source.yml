@@ -1,0 +1,40 @@
+name: sync-source
+
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-source.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载源码包
+        env:
+          SRC_ZIP: https://aka.doubaocdn.com/s/K9hWQ4jatS
+        run: |
+          set -euxo pipefail
+          curl -fSL --max-time 180 -o /tmp/src.zip "$SRC_ZIP"
+          mkdir -p /tmp/src
+          unzip -q /tmp/src.zip -d /tmp/src
+          ls /tmp/src
+
+      - name: 覆盖源码并提交
+        run: |
+          set -euxo pipefail
+          rsync -a --exclude '.git' /tmp/src/ ./
+          git config user.name "lanbox-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "源码无变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "feat(v3.6/v2.8): 网页直连共享、二维码、附近设备、目录权限、只读账号、限速"
+          git push
