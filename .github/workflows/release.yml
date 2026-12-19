@@ -28,11 +28,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: 下载产物并校验
+        # 注意：CDN 到 GitHub runner 偶尔极慢，卡住会白烧 Actions 分钟数，所以给 curl 加了硬超时。
+        # 更稳的做法是本地直接调 GitHub API 上传 release 资产（不依赖 CDN 中转）。
+        timeout-minutes: 12
         run: |
           set -euxo pipefail
           mkdir -p dist
-          curl -fSL --retry 3 --retry-all-errors -o "dist/$WIN_FILE" "$WIN_ZIP"
-          curl -fSL --retry 3 --retry-all-errors -o "dist/$AND_FILE" "$AND_APK"
+          curl -fSL --connect-timeout 20 --max-time 480 --retry 2 --retry-all-errors -o "dist/$WIN_FILE" "$WIN_ZIP"
+          curl -fSL --connect-timeout 20 --max-time 480 --retry 2 --retry-all-errors -o "dist/$AND_FILE" "$AND_APK"
           sha256sum dist/*
           echo "$WIN_SHA  dist/$WIN_FILE" | sha256sum -c -
           echo "$AND_SHA  dist/$AND_FILE" | sha256sum -c -
