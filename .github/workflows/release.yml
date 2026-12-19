@@ -12,14 +12,14 @@ permissions:
 
 # 发布新版本时只改下面这个 env 块（产物先传到可公开下载的地址）
 env:
-  WIN_TAG: windows-v3.4
-  AND_TAG: android-v2.6
-  WIN_ZIP: https://aka.doubaocdn.com/s/BBoO8lCHen
-  AND_APK: https://aka.doubaocdn.com/s/VFRa8xf4gO
-  WIN_SRC: https://aka.doubaocdn.com/s/xJLTVUSzDW
-  AND_SRC: https://aka.doubaocdn.com/s/278ZxWrsVm
-  WIN_SHA: 971d6a5280db5cd0e23f4ec42dfd05f2f3f01a140ee68a255a0139f10145674c
-  AND_SHA: c905443727c995630fb00c3c5fac9b685ea85e84f45d4618ad3c543371b254bb
+  WIN_TAG: windows-v3.7.2
+  AND_TAG: android-v2.9.2
+  WIN_FILE: LanBox-Windows-v3.7.2-exe-x64.zip
+  AND_FILE: LanBox-Android-v2.9.2.apk
+  WIN_ZIP: https://aka.doubaocdn.com/s/qxdzAMIUvJ
+  AND_APK: https://aka.doubaocdn.com/s/cqVxDKUDHK
+  WIN_SHA: ea42be198afcf6026b40050fb75c7e37ae27c7b47437b32f2c33bb074f3568f9
+  AND_SHA: a9fada8a6839f2723f76ec924fbe3fa2e8e981732d58847fc0d04d62d291cfc0
 
 jobs:
   publish:
@@ -31,56 +31,55 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p dist
-          curl -fSL -o dist/LanBox-Windows-v3.4-portable.zip "$WIN_ZIP"
-          curl -fSL -o dist/LanBox-Windows-v3.4-source.zip "$WIN_SRC"
-          curl -fSL -o dist/LanBox-Android-v2.6.apk "$AND_APK"
-          curl -fSL -o dist/LanBox-Android-v2.6-source.zip "$AND_SRC"
+          curl -fSL --retry 3 --retry-all-errors -o "dist/$WIN_FILE" "$WIN_ZIP"
+          curl -fSL --retry 3 --retry-all-errors -o "dist/$AND_FILE" "$AND_APK"
           sha256sum dist/*
-          echo "$WIN_SHA  dist/LanBox-Windows-v3.4-portable.zip" | sha256sum -c -
-          echo "$AND_SHA  dist/LanBox-Android-v2.6.apk" | sha256sum -c -
+          echo "$WIN_SHA  dist/$WIN_FILE" | sha256sum -c -
+          echo "$AND_SHA  dist/$AND_FILE" | sha256sum -c -
 
-      - name: 发布 Windows v3.4
+      - name: 发布 Windows v3.7.2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete "$WIN_TAG" --yes --cleanup-tag || true
           gh release create "$WIN_TAG" \
-            "dist/LanBox-Windows-v3.4-portable.zip" \
-            "dist/LanBox-Windows-v3.4-source.zip" \
-            --title "文件盒子 Windows v3.4" \
-            --notes "Windows 桌面端 v3.4（免安装，解压即用，支持 Windows 10 / 11）。
+            "dist/$WIN_FILE" \
+            --title "文件盒子 Windows v3.7.2" \
+            --notes "Windows 桌面端 v3.7.2（免安装 exe，解压即用，自带运行环境，支持 Windows 10 / 11）。
 
           ### 本次更新
 
-          - 修复「我的共享」右栏运行状态区域整体左对齐错位，复制地址 / 复制公网地址 不再向右缩进
-          - 传输记录持久保存：关闭后重开记录仍在，未完成任务转为「已暂停」，可继续断点续传
-          - 目录浏览支持多选 / 全选，批量下载（选一次目标文件夹全部落盘）、批量删除（一次确认、逐项执行、失败项单独列出）
-          - 界面细节按 Apple Design 调整：按钮按下即时反馈、短时回弹，顶栏三段式布局
+          - 弹窗全部改成应用内自绘：无边框圆角卡片 + 自绘标题头（右上 × 关闭、拖动标题可移动），不再出现系统灰底原生框
+          - 输入框改成自绘圆角框，去掉「系统白底 + 渐变断层」；聚焦时描边高亮
+          - 弹窗底板改为高不透明度深色底，背后界面不再透上来干扰阅读；窗口外框逐像素透明，只留圆角卡片与落影
+          - 「添加服务器 / 修改服务器」按内容自适应高度；改用户名、改密码、删除确认、新建目录、目录权限、批量删除确认全部走同一套自绘弹窗
+          - 上一版（v3.7.1）：右栏叠字与小贴士裁切修复、真按钮按压反馈、网页端多选与批量删除、局域网发现改手动扫描、二维码带默认普通账号
 
           ### 校验
 
-          - \`LanBox-Windows-v3.4-portable.zip\` SHA-256：\`971d6a5280db5cd0e23f4ec42dfd05f2f3f01a140ee68a255a0139f10145674c\`
+          - \`${{ env.WIN_FILE }}\` SHA-256：\`${{ env.WIN_SHA }}\`
           - 源码与仓库 \`windows/\` 目录一致"
 
-      - name: 发布 Android v2.6
+      - name: 发布 Android v2.9.2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete "$AND_TAG" --yes --cleanup-tag || true
           gh release create "$AND_TAG" \
-            "dist/LanBox-Android-v2.6.apk" \
-            "dist/LanBox-Android-v2.6-source.zip" \
-            --title "文件盒子 Android v2.6" \
-            --notes "Android 端 v2.6（minSdk 31，Android 12 及以上）。
+            "dist/$AND_FILE" \
+            --title "文件盒子 Android v2.9.2" \
+            --notes "Android 端 v2.9.2（minSdk 31，Android 12 及以上）。
 
           ### 本次更新
 
-          - 传输记录持久保存：退出后重开记录仍在，未完成任务转为「已暂停」，可继续断点续传
-          - 修复「打开目录」不跳文件管理器：多级兜底（FileProvider → ACTION_VIEW → ACTION_OPEN_DOCUMENT），Manifest 补 \`<queries>\`
-          - 目录浏览支持多选 / 全选，批量下载与批量删除
-          - 界面对齐与按压反馈按 Apple Design 统一（90ms 按下 / 220ms 回弹）
+          - 弹窗改用系统级高斯模糊（Android 12+ \`Window.setBackgroundBlurRadius\`）并加深遮罩，低版本退化为更深遮罩，不再靠「高透明度」露底
+          - 弹窗卡片换成更不透明的深色渐变底 + 白色细描边 + 投影，背后文字不会透上来
+          - 输入框重写：标题移到框外、边框与背景自绘，去掉浮动标题造成的「边框缺口 / 断层」
+          - 传输页「删除任务」「保存位置」两个弹窗也接入模糊与统一卡片
+          - 目录权限弹窗新增「浏览」按钮，可跳系统文件管理器选目录，自动换算成共享根下的相对路径
+          - 上一版（v2.9）：逐帧扫码、账号权限体系（管理员 / 普通账号）、手动扫描附近设备、按钮改紧凑样式
 
           ### 校验
 
-          - \`LanBox-Android-v2.6.apk\` SHA-256：\`c905443727c995630fb00c3c5fac9b685ea85e84f45d4618ad3c543371b254bb\`
+          - \`${{ env.AND_FILE }}\` SHA-256：\`${{ env.AND_SHA }}\`
           - 源码与仓库 \`android/\` 目录一致"

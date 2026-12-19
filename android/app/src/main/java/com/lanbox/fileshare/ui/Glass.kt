@@ -7,6 +7,8 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import android.os.Build
+import android.view.WindowManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,15 +22,26 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
@@ -36,7 +49,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -116,9 +128,10 @@ fun GlassButton(
     modifier: Modifier = Modifier,
     primary: Boolean = false,
     enabled: Boolean = true,
+    compact: Boolean = false,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(if (compact) 13.dp else 18.dp)
     // Apple 风格：按下瞬间就缩一点（90ms 起步），手一松立刻弹回，不等抬手才反馈
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -146,14 +159,18 @@ fun GlassButton(
                 indication = null,
                 enabled = enabled
             ) { onClick() }
-            .padding(vertical = 13.dp, horizontal = 14.dp),
+            .padding(
+                vertical = if (compact) 8.dp else 13.dp,
+                horizontal = if (compact) 12.dp else 14.dp
+            ),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
             color = if (primary) Color(0xFF06122A) else Color.White.copy(alpha = if (enabled) 1f else 0.4f),
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold
+            fontSize = if (compact) 12.sp else 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
         )
     }
 }
@@ -167,23 +184,50 @@ fun GlassTextField(
     placeholder: String = "",
     secret: Boolean = false
 ) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        modifier = modifier.fillMaxWidth(),
-        label = if (label.isEmpty()) null else ({ Text(label, color = TextSecondary) }),
-        placeholder = if (placeholder.isEmpty()) null else ({ Text(placeholder, color = TextSecondary.copy(alpha = 0.6f)) }),
-        singleLine = true,
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-        shape = RoundedCornerShape(14.dp),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = GlassText,
-            unfocusedTextColor = GlassText,
-            cursorColor = AccentCyan,
-            focusedBorderColor = AccentCyan,
-            unfocusedBorderColor = Color.White.copy(alpha = 0.25f)
-        )
-    )
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+    // 标题放外面、自己画边框：原来用 OutlinedTextField 的浮动标题，
+    // 标题会把边框「切」出一个缺口，看起来就是一条断层。
+    Column(modifier.fillMaxWidth()) {
+        if (label.isNotEmpty()) {
+            Text(
+                label, color = TextSecondary, fontSize = 11.sp,
+                modifier = Modifier.padding(start = 2.dp, bottom = 5.dp)
+            )
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(Color.White.copy(alpha = if (focused) 0.10f else 0.06f))
+                .border(
+                    if (focused) 1.5.dp else 1.dp,
+                    if (focused) AccentCyan else Color.White.copy(alpha = 0.18f),
+                    shape
+                )
+                .padding(horizontal = 14.dp, vertical = 13.dp)
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = TextStyle(color = GlassText, fontSize = 14.5.sp),
+                cursorBrush = SolidColor(AccentCyan),
+                visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused },
+                decorationBox = { inner ->
+                    Box {
+                        if (value.isEmpty() && placeholder.isNotEmpty()) {
+                            Text(placeholder, color = TextSecondary, fontSize = 14.5.sp)
+                        }
+                        inner()
+                    }
+                }
+            )
+        }
+    }
 }
 
 @Composable
@@ -207,5 +251,41 @@ fun TagChip(text: String, selected: Boolean, modifier: Modifier = Modifier, onCl
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
         )
+    }
+}
+
+/** 让弹窗背后的界面做高斯模糊（Android 12+ 系统级模糊），并加深遮罩、卡片底更实 */
+@Composable
+fun DialogBlur(dim: Float = 0.52f) {
+    val view = LocalView.current
+    LaunchedEffect(Unit) {
+        val provider = view.parent as? DialogWindowProvider ?: return@LaunchedEffect
+        val w = provider.window ?: return@LaunchedEffect
+        w.setDimAmount(dim)
+        w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { w.setBackgroundBlurRadius(56) }
+        }
+    }
+}
+
+/** 弹窗专用卡片：比普通 GlassCard 更不透明，免得背后内容透上来看着乱 */
+@Composable
+fun GlassDialogCard(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val shape = RoundedCornerShape(24.dp)
+    Box(
+        modifier
+            .fillMaxWidth()
+            .shadow(26.dp, shape)
+            .clip(shape)
+            .background(Brush.linearGradient(listOf(Color(0xF2141D33), Color(0xF20A1022))))
+            .border(1.dp, Color.White.copy(alpha = 0.22f), shape)
+            .padding(18.dp)
+    ) {
+        Column(content = content)
     }
 }

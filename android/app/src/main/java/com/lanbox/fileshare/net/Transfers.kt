@@ -209,55 +209,88 @@ object Transfers {
             }
         }
 
-        val client = try {
-            (if (t.cfg.type == "smb") SmbRemote(t.cfg) else FtpRemote(t.cfg)).also { it.connect() }
-        } catch (e: Exception) {
-            main.post {
-                t.status = TStatus.FAILED
-                t.error = e.message ?: e.javaClass.simpleName
-                persistSoon()
+        // 断线自愈：连接失败或传输中断时，最多续传重试 3 次
+        var attempt = 0
+        var from = startFrom
+        while (true) {
+            val client = try {
+                (if (t.cfg.type == "smb") SmbRemote(t.cfg) else FtpRemote(t.cfg)).also { it.connect() }
+            } catch (e: Exception) {
+                null
             }
-            return
-        }
-
-        t.client = client
-
-        try {
-            val local = File(t.localPath)
-            if (t.direction == "UP") {
-                client.upload(local, t.remotePath, startFrom, progress)
-            } else {
-                local.parentFile?.mkdirs()
-                client.download(t.remotePath, local, startFrom, progress)
-            }
-            main.post {
-                t.status = TStatus.DONE
-                t.done = if (t.total > 0) t.total else t.done
-                t.speed = 0
-                onFinished?.invoke(t)
-                persistSoon()
-            }
-        } catch (e: PausedTransfer) {
-            main.post { t.status = TStatus.PAUSED; t.speed = 0; persistSoon() }
-        } catch (e: CancelledTransfer) {
-            main.post { t.status = TStatus.CANCELLED; t.speed = 0; persistSoon() }
-        } catch (e: Exception) {
-            main.post {
-                if (t.cancelled.get()) {
-                    t.status = TStatus.CANCELLED
-                } else {
-                    t.status = TStatus.FAILED
-                    t.error = e.message ?: e.javaClass.simpleName
+            if (client == null) {
+                attempt++
+                if (attempt < 3 && !t.cancelled.get() && !t.paused.get()) {
+                    main.post { t.error = "连接失败，2 秒后重试（$attempt/3）"; persistSoon() }
+                    runCatching { Thread.sleep(2000) }
+                    continue
                 }
-                t.speed = 0
-                persistSoon()
-            }
-        } finally {
-            runCatching { client.close() }
-            t.client = null
-            // 没传完就停的，清掉残留文件（完整文件不碰）
-            if (t.status != TStatus.DONE && t.status != TStatus.PAUSED) {
+                main.post {
+                    t.status = if (t.cancelled.get()) TStatus.CANCELLED else TStatus.FAILED
+                    t.error = "连接失败"
+                    t.speed = 0
+                    persistSoon()
+                }
                 cleanup(t)
+                return
+            }
+
+            t.client = client
+            try {
+                val local = File(t.localPath)
+                if (t.direction == "UP") {
+                    client.upload(local, t.remotePath, from, progress)
+                } else {
+                    local.parentFile?.mkdirs()
+                    client.download(t.remotePath, local, from, progress)
+                }
+                runCatching { client.close() }
+                t.client = null
+                main.post {
+                    t.status = TStatus.DONE
+                    t.done = if (t.total > 0) t.total else t.done
+                    t.speed = 0
+                    t.error = null
+                    onFinished?.invoke(t)
+                    persistSoon()
+                }
+                return
+            } catch (e: PausedTransfer) {
+                runCatching { client.close() }
+                t.client = null
+                main.post { t.status = TStatus.PAUSED; t.speed = 0; persistSoon() }
+                return
+            } catch (e: CancelledTransfer) {
+                runCatching { client.close() }
+                t.client = null
+                main.post { t.status = TStatus.CANCELLED; t.speed = 0; persistSoon() }
+                cleanup(t)
+                return
+            } catch (e: Exception) {
+                runCatching { client.close() }
+                t.client = null
+                attempt++
+                from = t.done
+                if (attempt < 3 && !t.cancelled.get() && !t.paused.get()) {
+                    main.post {
+                        t.error = "连接中断，正在续传（$attempt/3）"
+                        persistSoon()
+                    }
+                    runCatching { Thread.sleep(2000) }
+                    continue
+                }
+                main.post {
+                    if (t.cancelled.get()) {
+                        t.status = TStatus.CANCELLED
+                    } else {
+                        t.status = TStatus.FAILED
+                        t.error = e.message ?: e.javaClass.simpleName
+                    }
+                    t.speed = 0
+                    persistSoon()
+                }
+                cleanup(t)
+                return
             }
         }
     }

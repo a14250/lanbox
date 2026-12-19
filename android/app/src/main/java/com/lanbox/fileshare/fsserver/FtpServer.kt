@@ -1,5 +1,6 @@
 package com.lanbox.fileshare.fsserver
 
+import com.lanbox.fileshare.data.Perms
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
@@ -34,7 +35,13 @@ class FtpServer(
     private var rootDir: File,
     private val port: Int,
     private val users: List<Pair<String, String>>,
-    private val enableTls: Boolean
+    private val enableTls: Boolean,
+    /** 账号权限：普通账号默认只能下载，管理员全开 */
+    private val userPerms: Map<String, com.lanbox.fileshare.data.UserPerm> = emptyMap(),
+    /** 目录权限规则，与网页共享共用 */
+    private val perms: List<com.lanbox.fileshare.data.DirPerm> = emptyList(),
+    /** 限速 KB/s，0 表示不限 */
+    private val speedKBps: Int = 0
 ) {
 
     /** 运行中切换共享目录 */
@@ -101,6 +108,9 @@ class FtpServer(
         var activeTarget: java.net.InetSocketAddress? = null
         var renameFrom: String? = null
         var type = "I"
+        /** 当前登录账号的权限 */
+        var perm = com.lanbox.fileshare.data.UserPerm.GUEST
+        var userName = ""
         /** REST 断点续传偏移 */
         var rest: Long = 0
 
@@ -136,6 +146,8 @@ class FtpServer(
                         if (matched) {
                             s.authed = true
                             s.failed = 0
+                            s.userName = u
+                            s.perm = userPerms[u] ?: com.lanbox.fileshare.data.UserPerm.GUEST
                             info.user = u
                             info.action = "空闲"
                             reply(s, "230 登录成功")
@@ -251,13 +263,23 @@ class FtpServer(
                     "DELE" -> {
                         if (!requireAuth(s)) return
                         val f = resolve(s, arg)
-                        if (f != null && f.isFile && f.delete()) reply(s, "250 删除成功") else reply(s, "550 删除失败")
+                        if (!s.perm.delete) {
+                            reply(s, "550 当前账号没有删除权限")
+                        } else if (f != null && !Perms.can(s.perm, perms, relativeTo(f), "delete")) {
+                            reply(s, "550 该目录不允许删除")
+                        } else if (f != null && f.isFile && f.delete()) {
+                            reply(s, "250 删除成功")
+                        } else {
+                            reply(s, "550 删除失败")
+                        }
                     }
                     "MKD", "XMKD" -> {
                         if (!requireAuth(s)) return
                         val f = resolve(s, arg)
                         when {
                             f == null -> reply(s, "550 创建失败：路径不合法")
+                            !s.perm.upload -> reply(s, "550 当前账号没有上传权限")
+                            !Perms.can(s.perm, perms, relativeTo(f), "mkdir") -> reply(s, "550 该目录不允许新建")
                             f.isDirectory || f.mkdirs() -> reply(s, "257 \"/${relativeTo(f)}\" 已创建")
                             else -> reply(s, "550 创建失败（同名目录或无写入权限）")
                         }
@@ -265,19 +287,41 @@ class FtpServer(
                     "RMD", "XRMD" -> {
                         if (!requireAuth(s)) return
                         val f = resolve(s, arg)
-                        if (f != null && f.isDirectory && f.delete()) reply(s, "250 已删除") else reply(s, "550 删除失败")
+                        if (!s.perm.delete) {
+                            reply(s, "550 当前账号没有删除权限")
+                        } else if (f != null && !Perms.can(s.perm, perms, relativeTo(f), "delete")) {
+                            reply(s, "550 该目录不允许删除")
+                        } else if (f != null && f.isDirectory && f.delete()) {
+                            reply(s, "250 已删除")
+                        } else {
+                            reply(s, "550 删除失败")
+                        }
                     }
                     "RNFR" -> {
                         if (!requireAuth(s)) return
-                        s.renameFrom = arg
-                        reply(s, "350 请提供新名称")
+                        val f = resolve(s, arg)
+                        if (!s.perm.modify) {
+                            reply(s, "550 当前账号没有改名权限")
+                        } else if (f != null && !Perms.can(s.perm, perms, relativeTo(f), "modify")) {
+                            reply(s, "550 该目录不允许改名")
+                        } else {
+                            s.renameFrom = arg
+                            reply(s, "350 请提供新名称")
+                        }
                     }
                     "RNTO" -> {
                         if (!requireAuth(s)) return
                         val from = resolve(s, s.renameFrom ?: "")
                         val to = resolve(s, arg)
-                        if (from != null && to != null && from.renameTo(to)) reply(s, "250 重命名成功")
-                        else reply(s, "550 重命名失败")
+                        if (!s.perm.modify) {
+                            reply(s, "550 当前账号没有改名权限")
+                        } else if (from != null && !Perms.allows(perms, relativeTo(from), "modify")) {
+                            reply(s, "550 该目录不允许改名")
+                        } else if (from != null && to != null && from.renameTo(to)) {
+                            reply(s, "250 重命名成功")
+                        } else {
+                            reply(s, "550 重命名失败")
+                        }
                         s.renameFrom = null
                     }
                     "QUIT" -> {
@@ -475,6 +519,10 @@ class FtpServer(
             reply(s, "550 文件不存在")
             return
         }
+        if (!Perms.allows(perms, relativeTo(f), "download")) {
+            reply(s, "550 该目录只允许上传，不能下载")
+            return
+        }
         reply(s, "150 文件大小 ${f.length()} 字节")
         val data = acceptedData(s)
         if (data == null) {
@@ -486,10 +534,12 @@ class FtpServer(
             FileInputStream(f).use { input ->
                 if (skip > 0) input.skip(skip)
                 val out = data.getOutputStream()
+                val throttle = Throttle(speedKBps)
                 val buf = ByteArray(256 * 1024)
                 var n: Int
                 while (input.read(buf).also { n = it } > 0) {
                     out.write(buf, 0, n)
+                    throttle.account(n)
                 }
                 out.flush()
             }
@@ -508,12 +558,21 @@ class FtpServer(
             reply(s, "550 路径不合法")
             return
         }
+        if (!s.perm.upload) {
+            reply(s, "550 当前账号没有上传权限")
+            return
+        }
+        if (!Perms.can(s.perm, perms, relativeTo(f), "upload")) {
+            reply(s, "550 该目录不允许上传")
+            return
+        }
         reply(s, "150 准备接收")
         val data = acceptedData(s)
         if (data == null) {
             reply(s, "425 无法建立数据连接")
             return
         }
+        val throttle = Throttle(speedKBps)
         try {
             f.parentFile?.mkdirs()
             val skip = s.rest.also { s.rest = 0 }
@@ -525,6 +584,7 @@ class FtpServer(
                         var n: Int
                         while (input.read(buf).also { n = it } > 0) {
                             raf.write(buf, 0, n)
+                            throttle.account(n)
                         }
                     }
                 }
@@ -535,6 +595,7 @@ class FtpServer(
                         var n: Int
                         while (input.read(buf).also { n = it } > 0) {
                             out.write(buf, 0, n)
+                            throttle.account(n)
                         }
                     }
                     out.flush()
@@ -545,6 +606,23 @@ class FtpServer(
             reply(s, "426 传输中断")
         } finally {
             runCatching { data.close() }
+        }
+    }
+
+    /** 按 KB/s 记账式限速，超速就短暂睡一下，不影响断点续传 */
+    private class Throttle(kbPerSec: Int) {
+        private val bps = kbPerSec.coerceAtLeast(0) * 1024L
+        private val startNs = System.nanoTime()
+        private var written = 0L
+
+        fun account(n: Int) {
+            if (bps <= 0L) return
+            written += n
+            val expectNs = written * 1_000_000_000L / bps
+            val gap = expectNs - (System.nanoTime() - startNs)
+            if (gap > 2_000_000L) {
+                runCatching { Thread.sleep((gap / 1_000_000L).coerceIn(1, 100)) }
+            }
         }
     }
 

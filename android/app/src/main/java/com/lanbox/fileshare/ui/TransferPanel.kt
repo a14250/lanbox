@@ -129,7 +129,8 @@ fun TransferPanel() {
         val active = t.status == TStatus.RUNNING || t.status == TStatus.QUEUED
         val hasFile = t.direction == "DOWN" && t.localFile.exists() && t.localFile.isFile
         Dialog(onDismissRequest = { removeTarget = null }) {
-            GlassCard(modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp)) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp)) {
                 Text("删除这条任务？", color = GlassText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -167,7 +168,8 @@ fun TransferPanel() {
                 .take(300)
         }
         Dialog(onDismissRequest = { pathDialog = null }) {
-            GlassCard(modifier = Modifier.fillMaxWidth().widthIn(max = 540.dp)) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.fillMaxWidth().widthIn(max = 540.dp)) {
                 Text("保存位置", color = GlassText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
                 Text(t.localPath, color = AccentCyan, fontSize = 10.5.sp)

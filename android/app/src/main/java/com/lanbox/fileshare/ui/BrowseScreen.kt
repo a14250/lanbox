@@ -460,7 +460,8 @@ fun BrowseScreen(config: ServerConfig, onBack: () -> Unit, onOpenTransfers: () -
     if (showMkdir) {
         var folderName by remember { mutableStateOf("新建文件夹") }
         Dialog(onDismissRequest = { showMkdir = false }) {
-            GlassCard(modifier = Modifier.fillMaxWidth().widthIn(max = 460.dp)) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.widthIn(max = 460.dp)) {
                 Text("新建目录", color = GlassText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(12.dp))
                 GlassTextField(folderName, { folderName = it }, label = "目录名")
@@ -482,7 +483,8 @@ fun BrowseScreen(config: ServerConfig, onBack: () -> Unit, onOpenTransfers: () -
 
     deleteTarget?.let { entry ->
         Dialog(onDismissRequest = { deleteTarget = null }) {
-            GlassCard(modifier = Modifier.fillMaxWidth().widthIn(max = 460.dp)) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.widthIn(max = 460.dp)) {
                 Text("删除${if (entry.isDir) "文件夹" else "文件"}？", color = GlassText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
                 Text(entry.name, color = TextSecondary, fontSize = 12.sp)
@@ -505,7 +507,8 @@ fun BrowseScreen(config: ServerConfig, onBack: () -> Unit, onOpenTransfers: () -
     // 批量删除确认
     deleteManyTarget?.let { list ->
         Dialog(onDismissRequest = { deleteManyTarget = null }) {
-            GlassCard(modifier = Modifier.fillMaxWidth().widthIn(max = 460.dp)) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.widthIn(max = 460.dp)) {
                 Text("删除选中的 ${list.size} 项？", color = GlassText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
                 val preview = list.take(6).joinToString("、") { it.name } + if (list.size > 6) " 等" else ""

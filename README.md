@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-2ea44f)
 ![Kotlin](https://img.shields.io/badge/Kotlin-1.9.24-7F52FF)
 
-> Windows 端 v3.4，Android 端 v2.6。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
+> Windows 端 v3.7.2，Android 端 v2.9.2。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
 
 ---
 
@@ -138,12 +138,12 @@ gradle assembleRelease
 
 | 平台 | 版本 | 安装包 |
 | --- | --- | --- |
-| Windows | v3.4 | [LanBox-Windows-v3.4-portable.zip](../../releases/download/windows-v3.4/LanBox-Windows-v3.4-portable.zip) |
-| Android | v2.6 | [LanBox-Android-v2.6.apk](../../releases/download/android-v2.6/LanBox-Android-v2.6.apk) |
+| Windows | v3.7.2 | [LanBox-Windows-v3.7.2-exe-x64.zip](../../releases/download/windows-v3.7.2/LanBox-Windows-v3.7.2-exe-x64.zip) |
+| Android | v2.9.2 | [LanBox-Android-v2.9.2.apk](../../releases/download/android-v2.9.2/LanBox-Android-v2.9.2.apk) |
 
 - Windows：免安装，解压后运行 `文件盒子.exe`，内置运行时，支持 Windows 10 / 11
 - Android：`minSdk 31`，Android 12 及以上
-- 同版本源码快照也在对应 Release 里；全部发布见 [Releases](../../releases)
+- 源码与仓库 `windows/`、`android/` 目录一致；全部发布见 [Releases](../../releases)
 - 想自己编译：跑 [build 工作流](../../actions/workflows/build.yml)，Windows fatJar 与 Android debug APK 会作为 artifact 输出
 
 ---

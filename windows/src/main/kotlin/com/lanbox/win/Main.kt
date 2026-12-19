@@ -1,16 +1,21 @@
 package com.lanbox.win
 
+import com.lanbox.win.data.DirPerm
+import com.lanbox.win.data.Perms
 import com.lanbox.win.data.ServerConfig
 import com.lanbox.win.data.ServerStore
 import com.lanbox.win.data.ShareConfig
 import com.lanbox.win.data.ShareStore
 import com.lanbox.win.data.ShareUser
+import com.lanbox.win.data.UserPerm
 import com.lanbox.win.data.AutoStart
 import com.lanbox.win.fsserver.FtpServer
+import com.lanbox.win.net.Discovery
 import com.lanbox.win.net.FtpRemote
 import com.lanbox.win.net.RemoteClient
 import com.lanbox.win.net.RemoteEntry
 import com.lanbox.win.net.SmbRemote
+import com.lanbox.win.net.WebServer
 import com.lanbox.win.net.TransferManager
 import com.lanbox.win.net.TransferStatus
 import com.lanbox.win.net.TransferTask
@@ -20,11 +25,17 @@ import com.lanbox.win.ui.GlassButton
 import com.lanbox.win.ui.GlassPanel
 import com.lanbox.win.ui.GlassRoot
 import com.lanbox.win.ui.MINT
+import com.lanbox.win.ui.NearbyDevices
+import com.lanbox.win.ui.PermissionSection
+import com.lanbox.win.ui.QrCard
 import com.lanbox.win.ui.TEXT_MAIN
 import com.lanbox.win.ui.TEXT_SUB
 import com.lanbox.win.ui.WARN
 import com.lanbox.win.ui.label
+import com.lanbox.win.ui.link
+import com.lanbox.win.ui.styledCheck
 import com.lanbox.win.ui.uiFont
+import com.lanbox.win.util.ShareLink
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
@@ -36,6 +47,11 @@ import java.awt.FlowLayout
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.Insets
+import java.awt.MenuItem
+import java.awt.PopupMenu
+import java.awt.SystemTray
+import java.awt.TrayIcon
+import java.awt.image.BufferedImage
 import java.awt.RenderingHints
 import java.awt.geom.RoundRectangle2D
 import java.awt.GridBagConstraints
@@ -61,8 +77,9 @@ import javax.swing.SwingUtilities
 import javax.swing.Timer
 import javax.swing.UIManager
 import kotlin.concurrent.thread
+import kotlin.system.exitProcess
 
-fun main() {
+fun main(args: Array<String>) {
     // 高清屏适配：声明进程 DPI 感知 + 打开 Swing 的 UI 缩放，字体按矢量放大不发虚
     System.setProperty("sun.java2d.dpiaware", "true")
     System.setProperty("sun.java2d.uiScale.enabled", "true")
@@ -81,7 +98,15 @@ fun main() {
         UIManager.put("Button.font", uiFont(12.5f))
         UIManager.put("List.font", uiFont(13f))
     }
-    SwingUtilities.invokeLater { MainFrame().isVisible = true }
+    // --tray：开机自启走这条路，窗口不弹出来，直接缩到托盘并提示一句
+    val silent = args.any { it.equals("--tray", true) || it.equals("--minimized", true) }
+    SwingUtilities.invokeLater {
+        val frame = MainFrame()
+        frame.startInTray = silent
+        frame.isVisible = !silent
+        frame.installTray()
+        if (silent) frame.notifyBackground()
+    }
 }
 
 /** 递归刷新，解决「操作后界面不更新、来回切页面才刷新」的问题 */
@@ -106,8 +131,13 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
     private val tabShare = GlassButton("我的共享", primary = false)
     private val tabTransfers = GlassButton("传输 0", primary = false)
 
+    /** 由 --tray 决定：启动后不弹窗，只留托盘图标 */
+    var startInTray = false
+    private var tray: TrayIcon? = null
+
     val shareInfo = label("未启动", 12f, TEXT_SUB)
     var ftpServerRef: FtpServer? = null
+    var webServerRef: WebServer? = null
     private var browsePanel: BrowsePanel? = null
     private var sharePanel: SharePanel? = null
     private var transfersPanel: TransfersPanel? = null
@@ -140,6 +170,82 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
 
         // 勾了开机自启就直接把共享服务拉起来
         SwingUtilities.invokeLater { sharePanel?.autoStartIfNeeded() }
+    }
+
+    /** 托盘图标：右击有菜单，左键双击回到窗口；没桌面环境时静默跳过 */
+    fun installTray() {
+        if (!SystemTray.isSupported() || tray != null) return
+        val img = runCatching { trayImage() }.getOrNull() ?: return
+        val popup = PopupMenu()
+        val open = MenuItem("打开面板")
+        open.addActionListener { showFromTray() }
+        val startItem = MenuItem("启动共享")
+        startItem.addActionListener {
+            SwingUtilities.invokeLater {
+                switchTab(1)
+                showFromTray()
+                sharePanel?.autoStartIfNeeded()
+            }
+        }
+        val quit = MenuItem("退出")
+        quit.addActionListener {
+            val current: TrayIcon? = tray
+            if (current != null) {
+                runCatching { SystemTray.getSystemTray().remove(current) }
+                tray = null
+            }
+            exitProcess(0)
+        }
+        popup.add(open)
+        popup.add(startItem)
+        popup.addSeparator()
+        popup.add(quit)
+        val icon = TrayIcon(img, "文件盒子 · 局域网文件共享", popup).apply {
+            isImageAutoSize = true
+            addActionListener {
+                if (it.actionCommand == "双击" || true) showFromTray()
+            }
+        }
+        runCatching { SystemTray.getSystemTray().add(icon) }.onSuccess { tray = icon }
+    }
+
+    private fun showFromTray() {
+        SwingUtilities.invokeLater {
+            isVisible = true
+            extendedState = JFrame.NORMAL
+            toFront()
+            requestFocus()
+        }
+    }
+
+    /** 静默托盘提示：MessageType.NONE 不带系统提示音 */
+    fun notifyBackground() {
+        val icon = tray ?: return
+        runCatching {
+            icon.displayMessage(
+                "文件盒子已后台启动",
+                "共享服务已在后台运行，双击托盘图标可打开面板。",
+                TrayIcon.MessageType.NONE
+            )
+        }
+    }
+
+    /** 托盘图标：深色圆角底 + 青色盒盖，靠代码画，不依赖外部图片 */
+    private fun trayImage(): BufferedImage {
+        val size = 32
+        val img = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
+        val g = img.createGraphics()
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        g.color = Color(0x0B, 0x1A, 0x2E)
+        g.fillRoundRect(0, 0, size, size, 10, 10)
+        g.color = Color(0x35, 0xD6, 0xE8)
+        g.fillRoundRect(6, 12, 20, 13, 4, 4)
+        g.color = Color(0x0B, 0x1A, 0x2E)
+        g.fillRect(6, 17, 20, 3)
+        g.color = Color(0x8A, 0xE6, 0xF2)
+        g.fillRoundRect(10, 6, 12, 5, 3, 3)
+        g.dispose()
+        return img
     }
 
     private fun buildHeader(): JPanel {
@@ -222,16 +328,68 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
             isOpaque = false
             border = BorderFactory.createEmptyBorder(14, 0, 0, 0)
         }
-        val addBtn = GlassButton("＋  添加服务器", primary = true).apply {
+        val addBtn = GlassButton("手动输入", primary = true).apply {
             addActionListener { AddServerDialog(this@MainFrame).isVisible = true }
         }
-        bottom.add(addBtn, BorderLayout.WEST)
+        val pasteBtn = GlassButton("粘贴连接串", small = true).apply {
+            toolTipText = "手机上「App 连接」二维码里那串 lanbox:// 开头的文字，贴进来就能建档"
+            addActionListener { pasteLink() }
+        }
+        val nearby = NearbyDevices { peer ->
+            AddServerDialog(
+                this@MainFrame,
+                prefill = ServerConfig(
+                    id = java.util.UUID.randomUUID().toString(),
+                    name = peer.name,
+                    type = if (peer.tls) "ftps" else "ftp",
+                    host = peer.host,
+                    port = peer.port,
+                    user = "",
+                    password = "",
+                    path = ""
+                )
+            ).isVisible = true
+        }
+        nearby.alignmentX = LEFT_ALIGNMENT
+        bottom.add(JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply {
+            isOpaque = false
+            add(addBtn)
+            add(pasteBtn)
+        }, BorderLayout.WEST)
+        bottom.add(nearby, BorderLayout.CENTER)
 
         outer.add(scroll, BorderLayout.CENTER)
         outer.add(bottom, BorderLayout.SOUTH)
 
         refreshServerList()
         return outer
+    }
+
+    /** 粘贴手机端的 lanbox:// 连接串，解析后直接弹窗确认 */
+    private fun pasteLink() {
+        val text = com.lanbox.win.ui.Dialogs.text(
+            this, "粘贴连接串", "把手机「App 连接」二维码里那串文字粘到这里",
+            hint = "形如 lanbox://ftps@192.168.1.5:9333?u=123"
+        )
+        if (text.isNullOrBlank()) return
+        val parsed = ShareLink.parse(text)
+        if (parsed == null) {
+            com.lanbox.win.ui.Dialogs.info(this, "解析失败", "这不是有效的连接串，需要以 lanbox:// 开头")
+            return
+        }
+        AddServerDialog(
+            this,
+            prefill = ServerConfig(
+                id = java.util.UUID.randomUUID().toString(),
+                name = parsed.name,
+                type = if (parsed.type == "ftps") "ftps" else "ftp",
+                host = parsed.host,
+                port = parsed.port,
+                user = parsed.user,
+                password = parsed.password,
+                path = ""
+            )
+        ).isVisible = true
     }
 
     fun refreshServerList() {
@@ -243,7 +401,7 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
                 alignmentX = LEFT_ALIGNMENT
                 add(label("还没有服务器", 22f, TEXT_MAIN, true))
                 add(Box.createVerticalStrut(8))
-                add(label("点左下角「＋ 添加服务器」，填上 NAS / 电脑 / 路由器的地址就能浏览文件", 13f, TEXT_SUB))
+                add(label("点左下角「手动输入」填地址，或从左侧「附近设备」直接点一台", 13f, TEXT_SUB))
                 add(Box.createVerticalStrut(16))
                 listOf(
                     "FTP · FTPS　　端口默认 21，FTPS 会自动升级加密（自签证书也支持）",
@@ -333,7 +491,12 @@ private class ServerCard(private val cfg: ServerConfig, private val frame: MainF
 }
 
 /** 添加 / 修改服务器对话框：传入 existing 即为修改模式（预填原值、保留 id） */
-class AddServerDialog(private val frame: MainFrame, private val existing: ServerConfig? = null) :
+class AddServerDialog(
+    private val frame: MainFrame,
+    private val existing: ServerConfig? = null,
+    /** 从二维码 / 附近设备带过来的预填值，不算「修改」，保存时新建一条 */
+    private val prefill: ServerConfig? = null
+) :
     javax.swing.JDialog(frame, if (existing == null) "添加服务器" else "修改服务器", true) {
 
     private val nameField = FieldRow("名称", "家里的 NAS")
@@ -354,19 +517,17 @@ class AddServerDialog(private val frame: MainFrame, private val existing: Server
     }
 
     init {
-        // 660 在小屏 / 大字体下会把底部「保存」按钮切掉，留足高度
-        setSize(470, 730)
-        minimumSize = Dimension(470, 700)
+        // 高度交给内容：字段改紧凑后固定 730 会剩一大片空底
         setLocationRelativeTo(frame)
         portField.setValue("21")
         // 修改模式：把原配置填回各输入框
-        existing?.let { e ->
+        (existing ?: prefill)?.let { e ->
             nameField.setValue(e.name); hostField.setValue(e.host); portField.setValue(e.port.toString())
             userField.setValue(e.user); passField.setValue(e.password); pathField.setValue(e.path)
         }
 
         val panel = GlassRoot(BorderLayout())
-        val box = GlassPanel(corner = 22, padding = 20).apply {
+        val box = GlassPanel(corner = 22, padding = 20, solid = true).apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
         }
 
@@ -403,8 +564,8 @@ class AddServerDialog(private val frame: MainFrame, private val existing: Server
             }
         }
 
-        box.add(label(if (existing == null) "添加服务器" else "修改服务器", 18f, TEXT_MAIN, true))
-        box.add(Box.createVerticalStrut(10))
+        box.add(com.lanbox.win.ui.glassDialogHeader(if (existing == null) "添加服务器" else "修改服务器", this))
+        box.add(Box.createVerticalStrut(4))
         box.add(nameField)
         box.add(Box.createVerticalStrut(8))
         box.add(label("协议", 11.5f, TEXT_SUB))
@@ -430,7 +591,12 @@ class AddServerDialog(private val frame: MainFrame, private val existing: Server
         }
         panel.add(pad, BorderLayout.CENTER)
         contentPane = panel
-        selectType(existing?.type ?: "ftp")
+        runCatching { isUndecorated = true }
+        pack()
+        setSize(470, height.coerceAtLeast(520))
+        minimumSize = Dimension(470, 500)
+        setLocationRelativeTo(frame)
+        selectType(existing?.type ?: prefill?.type ?: "ftp")
     }
 }
 
@@ -734,10 +900,8 @@ class BrowsePanel(private val cfg: ServerConfig, private val frame: MainFrame) :
             return
         }
         val preview = list.take(6).joinToString("、") { it.name } + if (list.size > 6) " 等" else ""
-        val ok = javax.swing.JOptionPane.showConfirmDialog(
-            this, "删除选中的 ${list.size} 项？\n$preview", "确认批量删除", javax.swing.JOptionPane.OK_CANCEL_OPTION
-        )
-        if (ok != javax.swing.JOptionPane.OK_OPTION) return
+        val ok = com.lanbox.win.ui.Dialogs.confirm(this, "确认批量删除", "删除选中的 ${list.size} 项？\n$preview", "删除")
+        if (!ok) return
         val c = client ?: return
         statusLabel.foreground = TEXT_SUB
         statusLabel.text = "正在删除 ${list.size} 项…"
@@ -761,7 +925,7 @@ class BrowsePanel(private val cfg: ServerConfig, private val frame: MainFrame) :
     }
 
     private fun createFolder() {
-        val name = javax.swing.JOptionPane.showInputDialog(this, "新目录名称", "新建目录")
+        val name = com.lanbox.win.ui.Dialogs.text(this, "新建目录", "目录名称", "新建文件夹")
         if (name.isNullOrBlank()) return
         val c = client ?: return
         val remote = if (path.isEmpty()) name else "$path/$name"
@@ -782,10 +946,8 @@ class BrowsePanel(private val cfg: ServerConfig, private val frame: MainFrame) :
     }
 
     private fun confirmDelete(entry: RemoteEntry) {
-        val ok = javax.swing.JOptionPane.showConfirmDialog(
-            this, "删除「${entry.name}」？", "确认删除", javax.swing.JOptionPane.OK_CANCEL_OPTION
-        )
-        if (ok != javax.swing.JOptionPane.OK_OPTION) return
+        val ok = com.lanbox.win.ui.Dialogs.confirm(this, "确认删除", "删除「${entry.name}」？删掉就找不回来了。", "删除")
+        if (!ok) return
         val c = client ?: return
         val remote = if (path.isEmpty()) entry.name else "$path/${entry.name}"
         thread(isDaemon = true) {
@@ -894,6 +1056,8 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
 
     private var cfg: ShareConfig = ShareStore.load()
     private val portField = FieldRow("端口", "2121")
+    private val webPortField = FieldRow("网页端口（浏览器直连）", "8080")
+    private val speedField = FieldRow("限速 KB/s（0 = 不限）", "0")
     private val userField = FieldRow("默认账号", "lanbox")
     private val passField = FieldRow("密码", "至少 4 位", secret = true)
     private val tlsBox = JCheckBox("加密传输（FTPS，自签证书）")
@@ -902,6 +1066,8 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
     private val rootLabel = label("", 10.5f, TEXT_SUB)
     private val info = label("", 12f, MINT)
     private val usersBox = JPanel()
+    private val permSection = PermissionSection { list -> cfg = cfg.copy(perms = list) }
+    private lateinit var qrCard: QrCard
     private val actionBtn = GlassButton("启动共享", primary = true)
     private val statusArea = JPanel()
     private var users: MutableList<ShareUser> = ArrayList()
@@ -920,6 +1086,9 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
         users = users.map { if (it.password.isBlank()) it.copy(password = randomPass()) else it }.toMutableList()
 
         portField.setValue(cfg.port.toString())
+        webPortField.setValue(cfg.webPort.toString())
+        speedField.setValue(cfg.speedKBps.toString())
+        permSection.setPerms(cfg.perms)
         userField.setValue(users.first().user)
         passField.setValue(users.first().password.ifBlank { randomPass() })
         tlsBox.isOpaque = false
@@ -998,6 +1167,9 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
             addRow(label("把这台电脑的文件夹以 FTP / FTPS 共享给同一局域网的手机、电视。", 13f, TEXT_SUB))
             gap(10)
             addRow(portField)
+            addRow(webPortField)
+            addRow(label("手机连热点后，浏览器打开 http://本机IP:网页端口 就能上传 / 下载", 10.5f, TEXT_SUB))
+            addRow(speedField)
             addRow(label("共享目录", 13f, TEXT_SUB))
             addRow(rootLabel)
             val rootRow = JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply {
@@ -1014,6 +1186,7 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
                 isOpaque = false
                 add(GlassButton("＋ 添加账号", small = true).apply { addActionListener { addUser() } })
             })
+            add(permSection, gbc(1.0, 8).apply { fill = GridBagConstraints.HORIZONTAL })
             addRow(tlsBox)
             addRow(publicBox)
             addRow(autoStartBox)
@@ -1040,8 +1213,20 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
             addRow(info)
         }
 
-        val right = GlassPanel(corner = 26, padding = 26).apply {
-            layout = BorderLayout()
+        val right = GlassPanel(corner = 26, padding = 18).apply {
+            // 竖向 GridBag：每个区块各占一行，内容再长也只是往下排，不会互相压字
+            layout = GridBagLayout()
+            border = BorderFactory.createEmptyBorder(20, 22, 20, 22)
+            var gcRow = 0
+            fun gb(c: java.awt.Component) {
+                add(c, GridBagConstraints().apply {
+                    gridx = 0; gridy = gcRow++
+                    weightx = 1.0
+                    fill = GridBagConstraints.HORIZONTAL
+                    anchor = GridBagConstraints.NORTHWEST
+                    insets = Insets(0, 0, 0, 0)
+                })
+            }
             val statusBox = JPanel().apply {
                 isOpaque = false
                 layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -1053,6 +1238,7 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
             val noteBox = JPanel().apply {
                 isOpaque = false
                 layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                add(Box.createVerticalStrut(14))
                 add(label("安全说明", 15f, TEXT_MAIN, true))
                 add(Box.createVerticalStrut(8))
                 listOf(
@@ -1066,19 +1252,68 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
                     add(Box.createVerticalStrut(4))
                 }
             }
-            add(statusBox, BorderLayout.NORTH)
-            add(noteBox, BorderLayout.SOUTH)
+            qrCard = QrCard(
+                webUrl = { "http://${FtpServer.localAddress()}:${webPortField.value().toIntOrNull() ?: 8080}" },
+                appLink = { withPwd ->
+                    val port = portField.value().toIntOrNull() ?: 2121
+                    val u = users.firstOrNull { !it.isAdmin } ?: users.firstOrNull()
+                    ShareLink.build(
+                        type = if (tlsBox.isSelected) "ftps" else "ftp",
+                        host = FtpServer.localAddress(),
+                        port = port,
+                        user = u?.user ?: "lanbox",
+                        name = "这台电脑",
+                        webPort = webPortField.value().toIntOrNull() ?: 8080,
+                        password = if (withPwd) (u?.password ?: "") else ""
+                    )
+                }
+            ) { msg, ok ->
+                info.foreground = if (ok) MINT else WARN
+                info.text = msg
+            }
+            val qrWrap = JPanel().apply {
+                isOpaque = false
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                alignmentX = LEFT_ALIGNMENT
+                add(Box.createVerticalStrut(18))
+                add(label("扫码连接", 15f, TEXT_MAIN, true).also { it.alignmentX = LEFT_ALIGNMENT })
+                add(Box.createVerticalStrut(8))
+                add(qrCard)
+            }
+            gb(statusBox)
+            gb(qrWrap)
+            gb(noteBox)
+            // 底部弹簧：内容不满一屏时贴顶，满屏则正常工作
+            add(Box.createVerticalGlue(), GridBagConstraints().apply {
+                gridx = 0; gridy = gcRow
+                weightx = 1.0; weighty = 1.0
+                fill = GridBagConstraints.BOTH
+            })
         }
 
         // 两栏按比例拉伸：整个窗口高度都用上
         val row = JPanel(GridBagLayout()).apply { isOpaque = false }
-        row.add(form, GridBagConstraints().apply {
+        val formScroll = JScrollPane(form).apply {
+            isOpaque = false
+            border = BorderFactory.createEmptyBorder()
+            viewport.isOpaque = false
+            horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_NEVER
+            verticalScrollBar.unitIncrement = 18
+        }
+        val rightScroll = JScrollPane(right).apply {
+            isOpaque = false
+            border = BorderFactory.createEmptyBorder()
+            viewport.isOpaque = false
+            horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_NEVER
+            verticalScrollBar.unitIncrement = 18
+        }
+        row.add(formScroll, GridBagConstraints().apply {
             gridx = 0; gridy = 0
             weightx = 0.54; weighty = 1.0
             fill = GridBagConstraints.BOTH
             insets = java.awt.Insets(0, 0, 0, 18)
         })
-        row.add(right, GridBagConstraints().apply {
+        row.add(rightScroll, GridBagConstraints().apply {
             gridx = 1; gridy = 0
             weightx = 0.46; weighty = 1.0
             fill = GridBagConstraints.BOTH
@@ -1103,45 +1338,39 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
     private fun rebuildUsers() {
         usersBox.removeAll()
         users.forEachIndexed { i, u ->
+            val badge = if (u.isAdmin) "管理员" else "普通账号"
+            val detail = if (u.isAdmin) {
+                "全部权限"
+            } else {
+                buildList {
+                    if (u.perm.download) add("下载")
+                    if (u.perm.upload) add("上传")
+                    if (u.perm.delete) add("删除")
+                    if (u.perm.modify) add("改名")
+                }.joinToString(" · ").ifEmpty { "无权限" }
+            }
             val row = JPanel(BorderLayout()).apply {
                 isOpaque = false
                 alignmentX = LEFT_ALIGNMENT
-                maximumSize = Dimension(Int.MAX_VALUE, 42)
-                preferredSize = Dimension(500, 42)
-                add(label("${u.user}  ·  ${masked(u.password)}", 11.5f, TEXT_MAIN), BorderLayout.CENTER)
+                maximumSize = Dimension(Int.MAX_VALUE, 46)
+                preferredSize = Dimension(500, 46)
+                add(JPanel().apply {
+                    isOpaque = false
+                    layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                    add(label("${u.user}  ·  ${masked(u.password)}", 12f, TEXT_MAIN))
+                    add(label("$badge · $detail", 10f, if (u.isAdmin) MINT else CYAN))
+                }, BorderLayout.CENTER)
             }
-            val ops = JPanel(FlowLayout(FlowLayout.RIGHT, 12, 0)).apply {
+            val ops = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 4)).apply {
                 isOpaque = false
-                border = BorderFactory.createEmptyBorder(0, 0, 0, 6)
-                add(JLabel("改名").apply {
-                    font = uiFont(10.5f); foreground = CYAN
-                    preferredSize = Dimension(36, 20)
-                    horizontalAlignment = JLabel.CENTER
-                    cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
-                    addMouseListener(object : MouseAdapter() {
-                        override fun mouseClicked(e: MouseEvent) { editUser(i) }
-                    })
-                })
-                add(JLabel("改密").apply {
-                    font = uiFont(10.5f); foreground = CYAN
-                    preferredSize = Dimension(36, 20)
-                    horizontalAlignment = JLabel.CENTER
-                    cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
-                    addMouseListener(object : MouseAdapter() {
-                        override fun mouseClicked(e: MouseEvent) { editPassword(i) }
-                    })
-                })
-                add(JLabel("删除").apply {
-                    font = uiFont(10.5f); foreground = WARN
-                    preferredSize = Dimension(36, 20)
-                    horizontalAlignment = JLabel.CENTER
-                    cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
-                    addMouseListener(object : MouseAdapter() {
-                        override fun mouseClicked(e: MouseEvent) {
-                            if (users.size <= 1) { info.foreground = WARN; info.text = "至少保留一个账号"; return }
-                            users.removeAt(i); persist(); rebuildUsers()
-                        }
-                    })
+                add(GlassButton("改名", small = true).apply { addActionListener { editUser(i) } })
+                add(GlassButton("改密", small = true).apply { addActionListener { editPassword(i) } })
+                add(GlassButton("权限", small = true).apply { addActionListener { editPerm(i) } })
+                add(GlassButton("删除", small = true).apply {
+                    addActionListener {
+                        if (users.size <= 1) { info.foreground = WARN; info.text = "至少保留一个账号"; return@addActionListener }
+                        users.removeAt(i); persist(); rebuildUsers()
+                    }
                 })
             }
             row.add(ops, BorderLayout.EAST)
@@ -1151,37 +1380,122 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
     }
 
     private fun editUser(index: Int) {
-        val v = javax.swing.JOptionPane.showInputDialog(this, "新用户名", users[index].user)
+        val v = com.lanbox.win.ui.Dialogs.text(this, "改用户名", "新用户名", users[index].user)
         if (v.isNullOrBlank()) return
-        users[index] = users[index].copy(user = v.trim())
+        val n = v.trim()
+        if (users.any { it.user == n && it !== users[index] }) {
+            info.foreground = WARN; info.text = "用户名已存在"; return
+        }
+        users[index] = users[index].copy(user = n)
         persist(); rebuildUsers()
     }
 
     private fun editPassword(index: Int) {
-        val field = JPasswordField(12)
-        val ret = javax.swing.JOptionPane.showConfirmDialog(this, field, "新密码（至少 4 位）", javax.swing.JOptionPane.OK_CANCEL_OPTION)
-        if (ret != javax.swing.JOptionPane.OK_OPTION) return
-        val np = String(field.password)
+        val np = com.lanbox.win.ui.Dialogs.text(
+            this, "改密码", "新密码", secret = true, hint = "至少 4 位"
+        ) ?: return
         if (np.length < 4) { info.foreground = WARN; info.text = "密码至少 4 位"; return }
         users[index] = users[index].copy(password = np)
         persist(); rebuildUsers()
     }
 
-    private fun addUser() {
-        val nameField = JTextField("user2", 10)
-        val passField2 = JPasswordField(10)
-        val panel = JPanel(GridLayout(2, 2, 8, 6)).apply {
-            add(JLabel("用户名")); add(nameField)
-            add(JLabel("密码")); add(passField2)
+    /** 改账号角色与四项权限；管理员角色下四项恒开，勾选只对普通账号有意义 */
+    private fun editPerm(index: Int) {
+        val u = users[index]
+        val adminBox = styledCheck("管理员（拥有全部权限，不受目录规则限制）", u.isAdmin)
+        val dl = styledCheck("允许下载", u.perm.download)
+        val up = styledCheck("允许上传", u.perm.upload)
+        val del = styledCheck("允许删除", u.perm.delete)
+        val mv = styledCheck("允许改名 / 移动", u.perm.modify)
+        fun syncPermState() {
+            val a = adminBox.isSelected
+            listOf(dl, up, del, mv).forEach { it.isEnabled = !a; if (a) it.isSelected = true }
         }
-        val ret = javax.swing.JOptionPane.showConfirmDialog(this, panel, "添加账号", javax.swing.JOptionPane.OK_CANCEL_OPTION)
-        if (ret != javax.swing.JOptionPane.OK_OPTION) return
-        val n = nameField.text.trim()
-        val p = String(passField2.password)
+        adminBox.addActionListener { syncPermState() }
+        syncPermState()
+        val panel = JPanel().apply {
+            isOpaque = false
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            alignmentX = LEFT_ALIGNMENT
+            add(adminBox)
+            add(Box.createVerticalStrut(8))
+            add(JPanel(GridLayout(2, 2, 6, 4)).apply {
+                isOpaque = false
+                alignmentX = LEFT_ALIGNMENT
+                maximumSize = Dimension(Int.MAX_VALUE, 58)
+                add(dl); add(up); add(del); add(mv)
+            })
+            add(Box.createVerticalStrut(6))
+            add(label("普通账号默认只有下载权，其他权限在这里逐项打开", 10.5f, TEXT_SUB))
+        }
+        val ret = com.lanbox.win.ui.Dialogs.panel(this, "账号权限 · ${u.user}", panel, "保存", 420)
+        if (!ret) return
+        if (u.isAdmin && !adminBox.isSelected && users.count { it.isAdmin && it !== u } == 0) {
+            info.foreground = WARN; info.text = "至少保留一个管理员"; return
+        }
+        users[index] = u.copy(
+            role = if (adminBox.isSelected) Perms.ROLE_ADMIN else Perms.ROLE_USER,
+            perm = UserPerm(dl.isSelected, up.isSelected, del.isSelected, mv.isSelected)
+        )
+        persist(); rebuildUsers()
+        info.foreground = MINT
+        info.text = "已更新 ${u.user} 的权限（重新启动共享后生效）"
+    }
+
+    private fun addUser() {
+        val nameField = com.lanbox.win.ui.GlassField(placeholder = "例如 guest", width = 240).apply { setText("guest") }
+        val passField2 = com.lanbox.win.ui.GlassField(secret = true, placeholder = "至少 4 位", width = 240)
+        val adminBox = styledCheck("管理员（拥有全部权限）")
+        val dl = styledCheck("允许下载", true)
+        val up = styledCheck("允许上传", false)
+        val del = styledCheck("允许删除", false)
+        val mv = styledCheck("允许改名 / 移动", false)
+        fun syncPermState() {
+            val a = adminBox.isSelected
+            listOf(dl, up, del, mv).forEach { it.isEnabled = !a; if (a) it.isSelected = true }
+        }
+        adminBox.addActionListener { syncPermState() }
+        val panel = JPanel().apply {
+            isOpaque = false
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            alignmentX = LEFT_ALIGNMENT
+            add(label("用户名", 11.5f, TEXT_SUB))
+            add(Box.createVerticalStrut(4))
+            nameField.alignmentX = LEFT_ALIGNMENT
+            add(nameField)
+            add(Box.createVerticalStrut(10))
+            add(label("密码", 11.5f, TEXT_SUB))
+            add(Box.createVerticalStrut(4))
+            passField2.alignmentX = LEFT_ALIGNMENT
+            add(passField2)
+            add(Box.createVerticalStrut(10))
+            add(adminBox)
+            add(Box.createVerticalStrut(6))
+            add(JPanel(GridLayout(2, 2, 6, 4)).apply {
+                isOpaque = false
+                alignmentX = LEFT_ALIGNMENT
+                maximumSize = Dimension(Int.MAX_VALUE, 58)
+                add(dl); add(up); add(del); add(mv)
+            })
+            add(Box.createVerticalStrut(6))
+            add(label("普通账号默认只有下载权；管理员拥有全部权限", 10.5f, TEXT_SUB))
+        }
+        val ret = com.lanbox.win.ui.Dialogs.panel(this, "添加账号", panel, "保存", 430)
+        if (!ret) return
+        val n = nameField.text().trim()
+        val p = passField2.text()
         if (n.isBlank()) { info.foreground = WARN; info.text = "用户名不能为空"; return }
         if (p.length < 4) { info.foreground = WARN; info.text = "密码至少 4 位"; return }
         if (users.any { it.user == n }) { info.foreground = WARN; info.text = "用户名已存在"; return }
-        users.add(ShareUser(n, p))
+        users.add(
+            ShareUser(
+                user = n,
+                password = p,
+                role = if (adminBox.isSelected) Perms.ROLE_ADMIN else Perms.ROLE_USER,
+                perm = if (adminBox.isSelected) UserPerm.ADMIN
+                else UserPerm(dl.isSelected, up.isSelected, del.isSelected, mv.isSelected)
+            )
+        )
         persist(); rebuildUsers()
         info.foreground = MINT
         info.text = "已添加账号 $n（重启共享后生效）"
@@ -1205,10 +1519,13 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
     private fun persist() {
         cfg = cfg.copy(
             port = portField.value().toIntOrNull() ?: 2121,
+            webPort = webPortField.value().toIntOrNull() ?: 8080,
+            speedKBps = (speedField.value().toIntOrNull() ?: 0).coerceAtLeast(0),
             tls = tlsBox.isSelected,
             root = cfg.root,
             users = users.toList(),
-            allowPublic = publicBox.isSelected
+            allowPublic = publicBox.isSelected,
+            perms = permSection.getPerms()
         )
         ShareStore.save(cfg)
     }
@@ -1218,6 +1535,9 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
         if (running) {
             frame.ftpServerRef?.stop()
             frame.ftpServerRef = null
+            frame.webServerRef?.stop()
+            frame.webServerRef = null
+            Discovery.stopBeacon()
             refreshStatus()
             info.foreground = TEXT_SUB
             info.text = "已停止"
@@ -1232,12 +1552,34 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
         }
         persist()
         val rootDir = File(cfg.root.ifBlank { defaultShareDir().absolutePath }).apply { mkdirs() }
-        val server = FtpServer(rootDir, port, users.map { it.user to it.password }, tlsBox.isSelected, publicBox.isSelected)
+        val webPort = (webPortField.value().toIntOrNull() ?: 8080).coerceIn(1, 65535)
+        if (webPort == port) {
+            info.foreground = WARN
+            info.text = "网页端口不能和 FTP 端口相同"
+            return
+        }
+        val server = FtpServer(
+            rootDir, port,
+            users.map { it.user to it.password },
+            tlsBox.isSelected,
+            publicBox.isSelected,
+            userPerms = users.associate { it.user to it.effective },
+            perms = cfg.perms,
+            speedKBps = cfg.speedKBps
+        )
         try {
             server.start()
             frame.ftpServerRef = server
-            info.foreground = MINT
-            info.text = "已启动，可在同一 WiFi 的设备上访问"
+            // 网页共享同时起来，端口冲突时只黄字提示，不影响 FTP
+            val web = WebServer(rootDir, webPort, users.toList(), cfg.perms, cfg.speedKBps)
+            val webOk = runCatching { web.start(); true }.getOrDefault(false)
+            if (webOk) {
+                frame.webServerRef = web
+                Discovery.startBeacon("这台电脑", port, webPort, tlsBox.isSelected)
+            }
+            info.foreground = if (webOk) MINT else WARN
+            info.text = if (webOk) "已启动：FTP/FTPS 与网页共享都在跑"
+            else "FTP 已启动，但网页端口 $webPort 被占用，浏览器直连不可用"
         } catch (e: Exception) {
             info.foreground = WARN
             info.text = "启动失败：${e.message}（端口可能被占用）"
@@ -1271,8 +1613,10 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
     fun refreshStatus(force: Boolean = false) {
         val server = frame.ftpServerRef
         val running = server?.running == true
+        qrCard.refresh()
         val sig = buildString {
             append(running); append('|').append(portField.value())
+            append('|').append(frame.webServerRef?.running == true).append('|').append(webPortField.value())
             append('|').append(publicBox.isSelected); append('|')
             append(publicIp ?: "?"); append('|')
             if (server != null) append(server.online.joinToString { "${it.user}@${it.ip}:${it.action}" })
@@ -1292,6 +1636,18 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
                 add(label("$proto://$ip:$port", 18f, MINT, true))
                 add(copyLink("$proto://$ip:$port") { info.foreground = MINT; info.text = "地址已复制" })
             })
+            val webPort = webPortField.value().toIntOrNull() ?: 8080
+            val webOn = frame.webServerRef?.running == true
+            if (webOn) {
+                statusArea.add(Box.createVerticalStrut(4))
+                statusArea.add(JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+                    isOpaque = false
+                    alignmentX = LEFT_ALIGNMENT
+                    add(label("http://$ip:$webPort", 15f, CYAN, true))
+                    add(copyLink("http://$ip:$webPort") { info.foreground = MINT; info.text = "网页地址已复制" })
+                    add(label("　浏览器直接打开，能上传 / 下载", 10.5f, TEXT_SUB))
+                })
+            }
             statusArea.add(Box.createVerticalStrut(4))
             statusArea.add(label("目录 ${cfg.root}", 11f, TEXT_SUB))
             statusArea.add(Box.createVerticalStrut(4))
@@ -1598,18 +1954,19 @@ private class TransferRow(private val task: TransferTask, private val manager: T
             actionsRow.add(link("终止", WARN) { manager.cancel(task) })
         } else {
             actionsRow.add(link("删除", WARN) {
-                val size = if (task.localFile.exists()) "\n并删除残留文件 " + task.localPath + "？" else ""
-                val ret = if (task.localFile.exists()) {
-                    javax.swing.JOptionPane.showConfirmDialog(
-                        actionsRow, "删除这条记录？$size", "删除任务",
-                        javax.swing.JOptionPane.YES_NO_CANCEL_OPTION
-                    )
-                } else javax.swing.JOptionPane.YES_OPTION
-                if (ret == javax.swing.JOptionPane.YES_OPTION) {
-                    runCatching { task.localFile.delete() }
+                if (!task.localFile.exists()) {
                     manager.removeTask(task)
-                } else if (ret == javax.swing.JOptionPane.NO_OPTION) {
-                    manager.removeTask(task)
+                } else {
+                    val pick = com.lanbox.win.ui.Dialogs.choice(
+                        actionsRow, "删除这条记录？",
+                        "残留文件还在：\n" + task.localPath,
+                        listOf("记录和文件都删", "只删记录", "取消")
+                    ) ?: -1
+                    when (pick) {
+                        0 -> { runCatching { task.localFile.delete() }; manager.removeTask(task) }
+                        1 -> manager.removeTask(task)
+                        else -> {}
+                    }
                 }
             })
         }
@@ -1664,31 +2021,20 @@ private fun randomPass(): String {
 }
 
 /**
- * 放在 IP / 地址后面的「复制」小链接：点一下写入剪贴板，文字临时变成「已复制」再变回来。
+ * 放在 IP / 地址后面的「复制」按钮：点一下写入剪贴板，文字临时变成「已复制」再变回来。
  */
-private fun copyLink(value: String, onDone: (() -> Unit)? = null): JLabel {
-    val link = JLabel("复制").apply {
-        font = uiFont(10.5f)
-        foreground = CYAN
-        cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
-        border = BorderFactory.createEmptyBorder(0, 8, 0, 0)
-        toolTipText = "复制 $value"
-    }
-    link.addMouseListener(object : MouseAdapter() {
-        override fun mouseClicked(e: MouseEvent) {
-            runCatching {
-                java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(value), null)
-            }
-            onDone?.invoke()
-            link.text = "已复制"
-            link.foreground = MINT
-            val t = Timer(1200) {
-                link.text = "复制"
-                link.foreground = CYAN
-            }
-            t.isRepeats = false
-            t.start()
+private fun copyLink(value: String, onDone: (() -> Unit)? = null): GlassButton {
+    val btn = GlassButton("复制", small = true)
+    btn.toolTipText = "复制 $value"
+    btn.addActionListener {
+        runCatching {
+            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(value), null)
         }
-    })
-    return link
+        onDone?.invoke()
+        btn.text = "已复制"
+        val t = Timer(1200) { btn.text = "复制" }
+        t.isRepeats = false
+        t.start()
+    }
+    return btn
 }

@@ -49,10 +49,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.lanbox.fileshare.data.ServerConfig
 import com.lanbox.fileshare.data.ServerStore
+import com.lanbox.fileshare.data.DirPerm
 import com.lanbox.fileshare.data.ShareAccount
 import com.lanbox.fileshare.data.SharePrefs
 import com.lanbox.fileshare.data.ShareSetup
+import com.lanbox.fileshare.data.Perms
+import com.lanbox.fileshare.data.UserPerm
 import com.lanbox.fileshare.fsserver.FtpServerService
+import com.lanbox.fileshare.net.Discovery
+import com.lanbox.fileshare.util.ShareLink
 import java.io.File
 import java.util.UUID
 
@@ -64,6 +69,8 @@ fun HomeScreen(store: ServerStore, onOpen: (Page) -> Unit) {
     var showAdd by remember { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<ServerConfig?>(null) }
     var deleteTarget by remember { mutableStateOf<ServerConfig?>(null) }
+    var scanning by remember { mutableStateOf(false) }
+    var prefill by remember { mutableStateOf<ServerConfig?>(null) }
 
     LiquidBackground {
         Column(
@@ -154,12 +161,29 @@ fun HomeScreen(store: ServerStore, onOpen: (Page) -> Unit) {
                         }
                     }
                     Spacer(Modifier.height(14.dp))
-                    GlassButton(
-                        text = "＋ 添加服务器",
-                        modifier = Modifier.fillMaxWidth(),
-                        primary = true,
-                        onClick = { showAdd = true }
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        GlassButton("⌨ 手动输入", Modifier.weight(1f), primary = true) {
+                            prefill = null
+                            showAdd = true
+                        }
+                        GlassButton("⛶ 扫码添加", Modifier.weight(1f)) { scanning = true }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    NearbyDevices { peer ->
+                        store.add(
+                            ServerConfig(
+                                id = UUID.randomUUID().toString(),
+                                name = peer.name,
+                                type = if (peer.tls) "ftps" else "ftp",
+                                host = peer.host,
+                                port = peer.port,
+                                user = "",
+                                password = ""
+                            )
+                        )
+                        servers = store.list()
+                        Toast.makeText(context, "已添加 ${peer.name}", Toast.LENGTH_SHORT).show()
+                    }
                 }
 
                 1 -> SharePanel(context)
@@ -171,11 +195,40 @@ fun HomeScreen(store: ServerStore, onOpen: (Page) -> Unit) {
 
     if (showAdd) {
         ServerDialog(
-            onDismiss = { showAdd = false },
+            initial = prefill,
+            title = if (prefill == null) "添加服务器" else "确认连接信息",
+            onDismiss = { showAdd = false; prefill = null },
             onSave = { cfg ->
-                store.add(cfg)
+                store.add(if (prefill != null) cfg.copy(id = UUID.randomUUID().toString()) else cfg)
                 servers = store.list()
                 showAdd = false
+                prefill = null
+            }
+        )
+    }
+
+    if (scanning) {
+        ScanScreen(
+            onClose = { scanning = false },
+            onScanned = { raw ->
+                val parsed = ShareLink.parse(raw)
+                if (parsed == null) {
+                    Toast.makeText(context, "这个码不是文件盒子的连接码", Toast.LENGTH_SHORT).show()
+                    false   // 继续扫下一帧
+                } else {
+                    scanning = false
+                    prefill = ServerConfig(
+                        id = UUID.randomUUID().toString(),
+                        name = parsed.name,
+                        type = parsed.type,
+                        host = parsed.host,
+                        port = parsed.port,
+                        user = parsed.user,
+                        password = parsed.password
+                    )
+                    showAdd = true
+                    true
+                }
             }
         )
     }
@@ -195,7 +248,8 @@ fun HomeScreen(store: ServerStore, onOpen: (Page) -> Unit) {
 
     deleteTarget?.let { server ->
         Dialog(onDismissRequest = { deleteTarget = null }) {
-            GlassCard(modifier = Modifier.fillMaxWidth().widthIn(max = 460.dp)) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.widthIn(max = 460.dp)) {
                 Text("删除服务器？", color = GlassText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
                 Text("${server.name}（${server.address}）的配置和密码会一并清除。", color = TextSecondary, fontSize = 12.sp)
@@ -225,6 +279,11 @@ private fun SharePanel(context: Context) {
     var editing by remember { mutableStateOf<ShareAccount?>(null) }
     var addingUser by remember { mutableStateOf(false) }
     var showDirPicker by remember { mutableStateOf(false) }
+    var webPort by remember { mutableStateOf(setup.webPort.toString()) }
+    var speed by remember { mutableStateOf(setup.speedKBps.toString()) }
+    var perms by remember { mutableStateOf(setup.perms) }
+    var editingPerm by remember { mutableStateOf<DirPerm?>(null) }
+    var permDialog by remember { mutableStateOf(false) }
 
     val info = FtpServerService.runningInfo   // Compose 可观察，启动/停止立即刷新
 
@@ -244,9 +303,12 @@ private fun SharePanel(context: Context) {
     fun persist() {
         val cfg = ShareSetup(
             port = port.toIntOrNull() ?: 2121,
+            webPort = webPort.toIntOrNull() ?: 8080,
             tls = tls,
             root = root,
-            accounts = accounts
+            accounts = accounts,
+            speedKBps = speed.toIntOrNull() ?: 0,
+            perms = perms
         )
         setup = cfg
         prefs.save(cfg)
@@ -297,21 +359,35 @@ private fun SharePanel(context: Context) {
                     "手机 / 另一台电脑：用「文件盒子」App 填上面的地址即可。\n" +
                         (if (info.tls) "Windows 资源管理器只认明文 FTP，要用它访问请先停掉共享、关闭「加密传输」再启动。\n"
                         else "Windows 资源管理器地址栏输入 ftp://${info.ip}:${info.port} 即可。\n") +
-                        "浏览器（Chrome / Edge）已不支持 ftp:// 地址，打不开是正常的。",
+                        "浏览器直接打开 http://${info.ip}:${info.webPort} 就能上传下载，不用装 App。",
                     color = TextSecondary, fontSize = 10.sp
                 )
             }
+            Spacer(Modifier.height(10.dp))
+            QrCard(setup = ShareSetup(
+                port = info.port, webPort = info.webPort, tls = info.tls,
+                root = info.root, accounts = accounts, speedKBps = 0, perms = perms
+            ), info = info) { copyToClipboard(context, it) }
             Spacer(Modifier.height(10.dp))
             GlassButton("停止共享", Modifier.fillMaxWidth()) {
                 FtpServerService.stop(context)
                 notice = "已停止"
             }
         } else {
-            GlassTextField(
-                value = port,
-                onValueChange = { port = it.filter { c -> c.isDigit() }.take(5) },
-                label = "端口", placeholder = "2121"
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                GlassTextField(
+                    value = port,
+                    onValueChange = { port = it.filter { c -> c.isDigit() }.take(5) },
+                    modifier = Modifier.weight(1f),
+                    label = "FTP 端口", placeholder = "2121"
+                )
+                GlassTextField(
+                    value = webPort,
+                    onValueChange = { webPort = it.filter { c -> c.isDigit() }.take(5) },
+                    modifier = Modifier.weight(1f),
+                    label = "网页端口", placeholder = "8080"
+                )
+            }
             Spacer(Modifier.height(10.dp))
 
             Text("共享目录", color = TextSecondary, fontSize = 11.sp)
@@ -344,37 +420,50 @@ private fun SharePanel(context: Context) {
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(14.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("登录账号", color = TextSecondary, fontSize = 11.sp, modifier = Modifier.weight(1f))
                 Text(
-                    "＋ 添加",
-                    color = AccentCyan, fontSize = 11.sp,
-                    modifier = Modifier.clickable { addingUser = true }.padding(4.dp)
+                    "登录账号", color = TextSecondary, fontSize = 11.sp,
+                    modifier = Modifier.weight(1f)
                 )
+                GlassButton("＋ 添加账号", primary = false, compact = true) { addingUser = true }
             }
+            Spacer(Modifier.height(6.dp))
             accounts.forEach { acc ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "${acc.user}  ·  ${mask(acc.password)}",
-                        color = GlassText, fontSize = 11.5.sp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        "修改", color = AccentCyan, fontSize = 10.5.sp,
-                        modifier = Modifier.clickable { editing = acc }.padding(4.dp)
-                    )
-                    Text(
-                        "删除", color = WarnRed, fontSize = 10.5.sp,
-                        modifier = Modifier.clickable {
+                val permText = if (acc.isAdmin) "全部权限" else buildList {
+                    if (acc.perm.download) add("下载")
+                    if (acc.perm.upload) add("上传")
+                    if (acc.perm.delete) add("删除")
+                    if (acc.perm.modify) add("改名")
+                }.joinToString(" · ").ifEmpty { "无权限" }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "${acc.user}  ·  ${mask(acc.password)}",
+                            color = GlassText, fontSize = 12.5.sp, maxLines = 1
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "${if (acc.isAdmin) "管理员" else "普通账号"} · $permText",
+                            color = if (acc.isAdmin) AccentCyan else TextSecondary,
+                            fontSize = 10.sp, maxLines = 1
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassButton("修改", primary = false, compact = true) { editing = acc }
+                        GlassButton("删除", primary = false, compact = true) {
                             if (accounts.size <= 1) {
                                 notice = "至少保留一个账号"
                             } else {
                                 accounts = accounts.filter { it != acc }
                                 persist()
                             }
-                        }.padding(4.dp)
-                    )
+                        }
+                    }
                 }
             }
 
@@ -395,6 +484,22 @@ private fun SharePanel(context: Context) {
                     )
                 )
             }
+            Spacer(Modifier.height(12.dp))
+            GlassTextField(
+                value = speed,
+                onValueChange = { speed = it.filter { c -> c.isDigit() }.take(5) },
+                label = "限速（KB/s，0 = 不限）", placeholder = "0"
+            )
+            Spacer(Modifier.height(12.dp))
+            PermissionSection(
+                perms = perms,
+                enabled = true,
+                onEdit = { rule -> editingPerm = rule; permDialog = true },
+                onRemove = { rule ->
+                    perms = perms.filter { it != rule }
+                    persist()
+                }
+            )
             Spacer(Modifier.height(12.dp))
             GlassButton("启动共享", Modifier.fillMaxWidth(), primary = true) {
                 val bad = accounts.firstOrNull { it.password.length < 4 }
@@ -453,6 +558,25 @@ private fun SharePanel(context: Context) {
         )
     }
 
+    if (permDialog) {
+        DirPermDialog(
+            initial = editingPerm,
+            root = root,
+            onDismiss = { permDialog = false; editingPerm = null },
+            onSave = { rule ->
+                perms = if (editingPerm == null) {
+                    perms.filter { it.path != rule.path } + rule
+                } else {
+                    perms.map { if (it == editingPerm) rule else it }
+                }
+                persist()
+                permDialog = false
+                editingPerm = null
+                notice = "权限已保存，重启共享后生效"
+            }
+        )
+    }
+
     if (showDirPicker) {
         DirectoryPickerDialog(
             start = root.ifBlank {
@@ -473,23 +597,79 @@ private fun SharePanel(context: Context) {
 private fun AccountDialog(initial: ShareAccount?, onDismiss: () -> Unit, onSave: (ShareAccount) -> Unit) {
     var user by remember { mutableStateOf(initial?.user ?: "") }
     var pass by remember { mutableStateOf(initial?.password ?: "") }
+    var admin by remember { mutableStateOf(initial?.isAdmin ?: false) }
+    var canDownload by remember { mutableStateOf(initial?.perm?.download ?: true) }
+    var canUpload by remember { mutableStateOf(initial?.perm?.upload ?: false) }
+    var canDelete by remember { mutableStateOf(initial?.perm?.delete ?: false) }
+    var canModify by remember { mutableStateOf(initial?.perm?.modify ?: false) }
 
     Dialog(onDismissRequest = onDismiss) {
-        GlassCard(modifier = Modifier.fillMaxWidth().widthIn(max = 460.dp)) {
+        DialogBlur()
+        GlassDialogCard(modifier = Modifier.widthIn(max = 460.dp)) {
             Text(if (initial == null) "添加账号" else "修改账号", color = GlassText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(12.dp))
             GlassTextField(user, { user = it }, label = "用户名", placeholder = "user2")
             Spacer(Modifier.height(10.dp))
             GlassTextField(pass, { pass = it }, label = "密码（至少 4 位）", secret = true)
+            Spacer(Modifier.height(10.dp))
+            AccountSwitch(
+                "管理员", "拥有全部权限，不受目录规则限制",
+                admin
+            ) { admin = it; if (it) {
+                canDownload = true; canUpload = true; canDelete = true; canModify = true
+            } }
+            AccountSwitch("允许下载", "能把文件拉走", canDownload, enabled = !admin) { canDownload = it }
+            AccountSwitch("允许上传", "能往共享目录里放文件", canUpload, enabled = !admin) { canUpload = it }
+            AccountSwitch("允许删除", "能删文件 / 删目录", canDelete, enabled = !admin) { canDelete = it }
+            AccountSwitch("允许改名", "能重命名文件 / 目录", canModify, enabled = !admin) { canModify = it }
+            Spacer(Modifier.height(4.dp))
+            Text("普通账号默认只有下载，其余权限在这里逐项打开。", color = TextSecondary, fontSize = 10.sp)
             Spacer(Modifier.height(14.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 GlassButton("取消", Modifier.weight(1f)) { onDismiss() }
                 GlassButton(
                     "保存", Modifier.weight(1f), primary = true,
                     enabled = user.isNotBlank() && pass.length >= 4
-                ) { onSave(ShareAccount(user.trim(), pass)) }
+                ) {
+                    onSave(
+                        ShareAccount(
+                            user = user.trim(),
+                            password = pass,
+                            role = if (admin) Perms.ROLE_ADMIN else Perms.ROLE_USER,
+                            perm = if (admin) UserPerm.ADMIN
+                            else UserPerm(canDownload, canUpload, canDelete, canModify)
+                        )
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun AccountSwitch(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onChange: (Boolean) -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = if (enabled) GlassText else TextSecondary, fontSize = 12.5.sp)
+            Text(hint, color = TextSecondary, fontSize = 10.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onChange,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = AccentCyan,
+                checkedTrackColor = Color(0x556FE3FF),
+                uncheckedThumbColor = Color(0xFFB9C4DA),
+                uncheckedTrackColor = Color(0x33FFFFFF)
+            )
+        )
     }
 }
 
@@ -505,7 +685,8 @@ fun DirectoryPickerDialog(start: String, onDismiss: () -> Unit, onPick: (String)
     }
 
     Dialog(onDismissRequest = onDismiss) {
-        GlassCard(modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp)) {
+        DialogBlur()
+        GlassDialogCard(modifier = Modifier.widthIn(max = 460.dp)) {
             Text("选择共享目录", color = GlassText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(6.dp))
             Text(current.absolutePath, color = TextSecondary, fontSize = 10.sp)
@@ -542,7 +723,12 @@ fun DirectoryPickerDialog(start: String, onDismiss: () -> Unit, onPick: (String)
 private fun mask(p: String): String = if (p.length <= 2) "••" else p.first() + "•".repeat(p.length - 1)
 
 @Composable
-private fun ServerDialog(onDismiss: () -> Unit, onSave: (ServerConfig) -> Unit, initial: ServerConfig? = null) {
+private fun ServerDialog(
+    onDismiss: () -> Unit,
+    onSave: (ServerConfig) -> Unit,
+    initial: ServerConfig? = null,
+    title: String = if (initial == null) "添加服务器" else "修改服务器"
+) {
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var type by remember { mutableStateOf(initial?.type ?: "ftp") }
     var host by remember { mutableStateOf(initial?.host ?: "") }
@@ -553,8 +739,9 @@ private fun ServerDialog(onDismiss: () -> Unit, onSave: (ServerConfig) -> Unit, 
     var selfSigned by remember { mutableStateOf(initial?.allowSelfSigned ?: true) }
 
     Dialog(onDismissRequest = onDismiss) {
-        GlassCard(modifier = Modifier.fillMaxWidth().widthIn(max = 500.dp), contentPadding = 20.dp) {
-            Text(if (initial == null) "添加服务器" else "修改服务器", color = GlassText, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        DialogBlur()
+        GlassDialogCard(modifier = Modifier.widthIn(max = 460.dp)) {
+            Text(title, color = GlassText, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(12.dp))
             GlassTextField(value = name, onValueChange = { name = it }, label = "名称", placeholder = "家里的 NAS")
             Spacer(Modifier.height(10.dp))
