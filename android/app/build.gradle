@@ -3,6 +3,15 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// 签名信息只从本地 keystore.properties 读（该文件已被 .gitignore 忽略，不要提交到仓库）；
+// CI / 别人机器上没有这个文件时跳过签名配置，仍能正常编译调试包。
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+def hasKeystore = keystorePropsFile.exists() && keystoreProps['storeFile'] != null
+
 android {
     namespace 'com.lanbox.fileshare'
     compileSdk 34
@@ -16,21 +25,23 @@ android {
     }
 
     signingConfigs {
-        release {
-            storeFile file('../../project/keystore/batterytracker.jks')
-            storePassword 'battery2026'
-            keyAlias 'batterytracker'
-            keyPassword 'battery2026'
+        if (hasKeystore) {
+            release {
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
         }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.release
+            if (hasKeystore) signingConfig signingConfigs.release
         }
         debug {
-            signingConfig signingConfigs.release
+            if (hasKeystore) signingConfig signingConfigs.release
         }
     }
 
