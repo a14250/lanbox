@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-2ea44f)
 ![Kotlin](https://img.shields.io/badge/Kotlin-1.9.24-7F52FF)
 
-> Windows 端 v3.7.3，Android 端 v2.9.2。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
+> Windows 端 v3.7.4，Android 端 v2.9.2，直链盒子 v1.3。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
 
 ---
 
@@ -58,7 +58,17 @@
 - **每条地址单独开关**：公网 IPv6、公网 IPv4、局域网三条通道各有自己的「开 / 关」，关掉的那一路请求直接 403，其它地址照旧可用（只想走 IPv6、不想暴露 IPv4 时，把 IPv4 那一路关掉即可）
 - **文件夹自动打包**：访问文件夹直链时边读边压成 zip 流式发送，中文名保留，不落临时文件
 - **断点续传**：支持 `Range` 请求（手机迅雷、浏览器下载器都能续）
+- **下载记录**：每条直链下面记着「谁、什么时候、从哪个 IP、下了多少字节」——单文件下载和文件夹打包下载都会记，设备按 UA 识别成「Chrome · Android / 微信 / curl」这类，最多留 60 条，可展开全部、可一键清空；关掉软件再开还在
 - 关掉软件后直链随之暂停，下次启动自动接回原来那几条（令牌、提取码、有效期都不变）
+
+### 直链盒子（Android 独立 App）
+
+只做公网直链一件事的精简版，用来在手机上验证直链（`com.lanbox.link`，包名与文件盒子不同，可以与它并存）：
+
+- 选一个文件或整个文件夹 → 生成公网下载地址；令牌 + 提取码 + 有效期、三件套访问控制与 PC 端一致
+- **只给 IPv6 地址**：手机拿到公网 IPv6 才能被外网访问，面板只显示出口 IPv6 那一条，不做无用的 IPv4 / 局域网地址
+- 每条直链同样带**下载记录**（时间 / 设备 / 通道 / IP / 字节数 / 是否分片），面板里可展开全部、可清空
+- 前台服务 + 唤醒锁保活，并提供「免电池优化」引导，避免息屏几分钟后进程被系统冻结、端口在听却不回包
 
 ---
 
@@ -103,6 +113,21 @@ lanbox/
 │        │  ├─ fsserver/        # 内置 FTP/FTPS 服务端 + 前台服务
 │        │  └─ ui/              # HomeScreen、BrowseScreen、TransferPanel、Glass（控件与主题）
 │        └─ res/                # 图标、字符串、主题、FileProvider 路径
+│
+├─ android-link/                # 直链盒子：公网直链独立版（Kotlin + Compose，包名 com.lanbox.link）
+│  ├─ build.gradle
+│  ├─ settings.gradle
+│  ├─ gradle.properties
+│  └─ app/
+│     ├─ build.gradle
+│     └─ src/main/
+│        ├─ AndroidManifest.xml
+│        ├─ java/com/lanbox/link/
+│        │  ├─ MainActivity.kt   # 直链面板：新建、改有效期、逐条开关、下载记录
+│        │  ├─ LinkHub.kt        # 直链服务单例（启动/停止、地址列表）
+│        │  ├─ LinkService.kt    # 前台服务 + 唤醒锁
+│        │  └─ net/LinkShare.kt  # 直链 HTTP 服务端（与 windows 端同一套协议实现）
+│        └─ res/                 # 图标、字符串、主题
 │
 └─ docs/
    ├─ screenshots/              # 界面截图（Windows / Android）
@@ -151,12 +176,14 @@ gradle assembleRelease
 
 | 平台 | 版本 | 安装包 |
 | --- | --- | --- |
-| Windows | v3.7.3 | [LanBox-Windows-v3.7.3-exe-x64.zip](../../releases/download/windows-v3.7.3/LanBox-Windows-v3.7.3-exe-x64.zip) |
-| Android | v2.9.2 | [LanBox-Android-v2.9.2.apk](../../releases/download/android-v2.9.2/LanBox-Android-v2.9.2.apk) |
+| Windows | v3.7.4 | [LanBox-Windows-v3.7.4-exe-x64.zip](../../releases/download/windows-v3.7.4/LanBox-Windows-v3.7.4-exe-x64.zip) |
+| Android · 直链盒子 | v1.3 | [LinkBox-Android-v1.3.apk](../../releases/download/android-link-v1.3/LinkBox-Android-v1.3.apk) |
+| Android · 文件盒子 | v2.9.2 | [LanBox-Android-v2.9.2.apk](../../releases/download/android-v2.9.2/LanBox-Android-v2.9.2.apk) |
 
 - Windows：免安装，解压后运行 `文件盒子.exe`，内置运行时，支持 Windows 10 / 11
 - Android：`minSdk 31`，Android 12 及以上
-- 源码与仓库 `windows/`、`android/` 目录一致；全部发布见 [Releases](../../releases)
+- 直链盒子是独立包名（`com.lanbox.link`），可以和文件盒子装在同一台手机上；它只做公网直链，且只给 IPv6 地址
+- 源码与仓库 `windows/`、`android/`、`android-link/` 目录一致；全部发布见 [Releases](../../releases)
 - 想自己编译：跑 [build 工作流](../../actions/workflows/build.yml)，Windows fatJar 与 Android debug APK 会作为 artifact 输出
 
 ---
@@ -194,3 +221,4 @@ gradle assembleRelease
 ## 许可证
 
 [MIT](LICENSE) © 2026 a14250
+
