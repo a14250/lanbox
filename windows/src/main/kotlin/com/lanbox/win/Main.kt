@@ -91,7 +91,7 @@ fun main(args: Array<String>) {
         val file = File("D:\\文件盒子\\linktest\\hello.txt")
         val dir = File("D:\\文件盒子\\linktest")
         srv.create(file, "1234", 3600_000L)
-        srv.create(dir, "5678", 0L)
+        srv.create(dir, "5678", 0L).also { it.openV6 = false }
         SwingUtilities.invokeAndWait {
             val dlg = com.lanbox.win.ui.PublicLinkDialog(
                 javax.swing.JPanel(), { 9334 }, { srv }, { }
@@ -133,17 +133,24 @@ fun main(args: Array<String>) {
         val expired = srv.create(fileTarget, "5678", 1L)
         val dir = if (target.isDirectory) srv.create(target, "1234", 3600_000L) else null
         val off = srv.create(fileTarget, "", 3600_000L).also { it.enabled = false }
+        // 逐路开关自检用的三条：只关局域网 / 只关 IPv6 / 只关公网 IPv4
+        val lanOff = srv.create(fileTarget, "", 3600_000L).also { it.openLan = false }
+        val v6Off = srv.create(fileTarget, "", 3600_000L).also { it.openV6 = false }
+        val v4Off = srv.create(fileTarget, "", 3600_000L).also { it.openV4 = false }
         println("FILE=${withCode.token}")
         println("NOCODE=${noCode.token}")
         println("EXPIRED=${expired.token}")
         println("DIR=${dir?.token ?: "-"}")
         println("OFF=${off.token}")
+        println("LANOFF=${lanOff.token}")
+        println("V6OFF=${v6Off.token}")
+        println("V4OFF=${v4Off.token}")
         // 存档往返自检：存进去再读出来，条数与令牌要对得上（测完把原有数据写回）
         runCatching {
             val prev = com.lanbox.win.net.LinkStore.load()
             com.lanbox.win.net.LinkStore.save(srv.list())
             val back = com.lanbox.win.net.LinkStore.load()
-            println("STORE=${back.size}/${srv.list().size} tokenOk=${back.any { it.token == withCode.token }} codeOk=${back.any { it.code == "1234" }}")
+            println("STORE=${back.size}/${srv.list().size} tokenOk=${back.any { it.token == withCode.token }} codeOk=${back.any { it.code == "1234" }} lanOffOk=${back.any { it.token == lanOff.token && !it.openLan && it.openV4 && it.openV6 }}")
             com.lanbox.win.net.LinkStore.save(prev)
         }
         Thread.sleep(300_000L)

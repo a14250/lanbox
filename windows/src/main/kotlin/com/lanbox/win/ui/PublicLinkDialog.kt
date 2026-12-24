@@ -1,5 +1,6 @@
 package com.lanbox.win.ui
 
+import com.lanbox.win.net.Channel
 import com.lanbox.win.net.LinkItem
 import com.lanbox.win.net.LinkShareServer
 import com.lanbox.win.net.LinkStore
@@ -380,26 +381,10 @@ class PublicLinkDialog(
         if (pairs.isEmpty()) {
             links.add(label("还没探测到可用地址，稍后自动重试", 11f, WARN))
         }
-        pairs.forEach { (tag, url) ->
-            val row = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
-                isOpaque = false
-                alignmentX = LEFT_ALIGN
-                maximumSize = Dimension(Int.MAX_VALUE, 28)
-                add(label(tag, 10.5f, MUTED))
-                add(label(shortUrl(url), 10.5f, CYAN, true).also { it.toolTipText = url })
-                add(copyBtn(url))
-            }
-            links.add(row)
-        }
+        pairs.forEach { lu -> links.add(channelRow(item, lu.tag, lu.url, lu.channel)) }
+        // 局域网自测单独一行（服务其实还没起时也能先给自己点一下试试）
         val lanUrl = "http://${PublicNet.localIpv4()}:${server?.port ?: portProvider()}/s/${item.token}"
-        links.add(JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
-            isOpaque = false
-            alignmentX = LEFT_ALIGN
-            maximumSize = Dimension(Int.MAX_VALUE, 28)
-            add(label("局域网自测", 10.5f, MUTED))
-            add(label(shortUrl(lanUrl), 11f, TEXT_SUB))
-            add(copyBtn(lanUrl))
-        })
+        links.add(channelRow(item, "局域网自测", lanUrl, Channel.LAN))
 
         val ops = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
             isOpaque = false
@@ -447,6 +432,35 @@ class PublicLinkDialog(
         }
     }
 
+    /**
+     * 一行地址：标签 + 单独开关 + 网址 + 复制。
+     * 开关只管这一条通道（公网 IPv4 / 公网 IPv6 / 局域网），关掉后服务端对该来源直接 403。
+     */
+    private fun channelRow(item: LinkItem, tag: String, url: String, ch: Channel): JPanel {
+        val on = item.open(ch)
+        return JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+            isOpaque = false
+            alignmentX = LEFT_ALIGN
+            maximumSize = Dimension(Int.MAX_VALUE, 30)
+            add(label(tag, 10.5f, if (on) MUTED else WARN))
+            add(GlassButton(if (on) "开" else "关", small = true).apply {
+                setPrimary(on)
+                toolTipText = if (on) "点一下只关掉「$tag」这一路，其它地址照旧" else "点一下重新放行「$tag」"
+                addActionListener {
+                    item.setOpen(ch, !item.open(ch))
+                    persist()
+                    info.foreground = MINT
+                    info.text = "「${item.name}」${ch.tag}已" + if (item.open(ch)) "开启" else "关闭"
+                    rebuildList(); rebuildStatus()
+                }
+            })
+            add(label(shortUrl(url), 10.5f, if (on) CYAN else MUTED, on).also {
+                it.toolTipText = if (on) url else "$url（这一路已关）"
+            })
+            add(copyBtn(url).also { it.isEnabled = on })
+        }
+    }
+
     private fun shortUrl(url: String): String =
         if (url.length <= 110) url else url.substring(0, 92) + "…" + url.substring(url.length - 14)
 
@@ -479,15 +493,15 @@ class PublicLinkDialog(
 
     private fun copyShareText(item: LinkItem) {
         val server = serverRef() ?: return
-        val pairs = server.linksOf(item)
+        val pairs = server.linksOf(item).filter { item.open(it.channel) }
         val sb = StringBuilder()
         sb.append("文件盒子分享：").append(item.name).append('\n')
         if (item.code.isNotEmpty()) sb.append("提取码：").append(item.code).append('\n')
         if (item.expireAt > 0L) sb.append("有效期至：").append(timeText(item.expireAt)).append('\n')
         if (pairs.isEmpty()) {
-            sb.append("（暂未探测到公网地址）")
+            sb.append("（暂未探测到公网地址，或公网那两路都关着）")
         } else {
-            pairs.forEach { (tag, url) -> sb.append(tag).append("：").append(url).append('\n') }
+            pairs.forEach { lu -> sb.append(lu.tag).append("：").append(lu.url).append('\n') }
         }
         runCatching {
             java.awt.Toolkit.getDefaultToolkit().systemClipboard
@@ -511,7 +525,7 @@ class PublicLinkDialog(
 
     private fun showQr(item: LinkItem) {
         val server = serverRef() ?: return
-        val url = server.linksOf(item).firstOrNull()?.second ?: return
+        val url = server.linksOf(item).firstOrNull { item.open(it.channel) }?.url ?: return
         val img = runCatching { Qr.image(url, 240) }.getOrNull()
         val panel = JPanel(GridLayout(1, 1)).apply {
             isOpaque = false

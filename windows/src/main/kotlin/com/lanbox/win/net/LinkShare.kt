@@ -46,10 +46,39 @@ class LinkItem(
     @Volatile var expireAt: Long,
     /** 关闭后链接立刻失效，重新开启即可恢复（不删任务） */
     @Volatile var enabled: Boolean = true,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    /** 公网 IPv4 这一路是否放行 */
+    @Volatile var openV4: Boolean = true,
+    /** 公网 IPv6 这一路是否放行 */
+    @Volatile var openV6: Boolean = true,
+    /** 局域网 / 本机自测这一路是否放行 */
+    @Volatile var openLan: Boolean = true
 ) {
     val expired: Boolean get() = expireAt > 0 && System.currentTimeMillis() >= expireAt
     val alive: Boolean get() = enabled && !expired
+
+    /** 某一路是否可访问；总开关关了就是全关 */
+    fun open(channel: Channel): Boolean = enabled && when (channel) {
+        Channel.LAN -> openLan
+        Channel.V4 -> openV4
+        Channel.V6 -> openV6
+    }
+
+    fun setOpen(channel: Channel, on: Boolean) {
+        when (channel) {
+            Channel.LAN -> openLan = on
+            Channel.V4 -> openV4 = on
+            Channel.V6 -> openV6 = on
+        }
+    }
+
+    /** 关掉某一路后，界面上这一行显示成什么样 */
+    fun channelStateText(channel: Channel): String = when {
+        !enabled -> "总开关已关"
+        !open(channel) -> "这一路已关"
+        expired -> "已过期"
+        else -> "开启"
+    }
 
     val stateText: String
         get() = when {
@@ -58,6 +87,44 @@ class LinkItem(
             expireAt == 0L -> "永久有效"
             else -> "剩余 " + leftText(expireAt - System.currentTimeMillis())
         }
+}
+
+/** 访问来源的三条通道：局域网（含本机回环）、公网 IPv4、公网 IPv6 */
+enum class Channel(val tag: String) {
+    LAN("局域网"),
+    V4("公网 IPv4"),
+    V6("公网 IPv6")
+}
+
+/** 一条可以直接发给别人的下载地址，带上它属于哪条通道，界面据此做单独开关 */
+class LinkUrl(val tag: String, val url: String, val channel: Channel)
+
+/**
+ * 判断来访地址属于哪条通道：私有 / 回环 / 链路本地 / ULA 算局域网，其余按地址族分 IPv4、IPv6。
+ * 注意双栈 socket 可能把 IPv4 来源报成 ::ffff:a.b.c.d，先剥掉前缀再判。
+ */
+fun channelOfIp(rawIp: String): Channel {
+    var ip = rawIp.substringBefore('%').trim()
+    if (ip.startsWith("::ffff:", true)) ip = ip.substring(7)
+    if (ip == "::1" || ip == "0:0:0:0:0:0:0:1" || ip.startsWith("127.")) return Channel.LAN
+    if (ip.contains(':')) {
+        val low = ip.lowercase(Locale.US)
+        if (low.startsWith("fe8") || low.startsWith("fe9") ||
+            low.startsWith("fea") || low.startsWith("feb")
+        ) return Channel.LAN
+        if (low.startsWith("fc") || low.startsWith("fd")) return Channel.LAN
+        return Channel.V6
+    }
+    val p = ip.split('.')
+    if (p.size == 4) {
+        val a = p[0].toIntOrNull() ?: return Channel.V4
+        val b = p[1].toIntOrNull() ?: return Channel.V4
+        if (a == 10) return Channel.LAN
+        if (a == 192 && b == 168) return Channel.LAN
+        if (a == 172 && b in 16..31) return Channel.LAN
+        if (a == 169 && b == 254) return Channel.LAN
+    }
+    return Channel.V4
 }
 
 class LinkShareServer(port: Int) {
@@ -206,19 +273,19 @@ class LinkShareServer(port: Int) {
         return true
     }
 
-    /** 某条任务在该端是否可能被访问到；界面据此决定要不要显示这条链接 */
-    fun linksOf(item: LinkItem, includeLocals: Boolean = false): List<Pair<String, String>> {
-        val out = ArrayList<Pair<String, String>>()
+    /** 某条任务在各端对应的下载地址（带通道标记），界面据此逐条开关 */
+    fun linksOf(item: LinkItem, includeLocals: Boolean = false): List<LinkUrl> {
+        val out = ArrayList<LinkUrl>()
         if (includeLocals) {
             val lan = PublicNet.localIpv4()
-            out.add("局域网 IPv4" to "http://$lan:$port/s/${item.token}")
+            out.add(LinkUrl("局域网 IPv4", "http://$lan:$port/s/${item.token}", Channel.LAN))
         }
         PublicNet.globalIpv6().take(2).forEachIndexed { i, v6 ->
-            val label = if (i == 0) "公网 IPv6" else "公网 IPv6（备用）"
-            out.add(label to "http://[${v6.address}]:$port/s/${item.token}")
+            val tag = if (i == 0) "公网 IPv6" else "公网 IPv6（备用）"
+            out.add(LinkUrl(tag, "http://[${v6.address}]:$port/s/${item.token}", Channel.V6))
         }
         val pip = PublicNet.publicIpv4()
-        if (pip != null) out.add("公网 IPv4" to "http://$pip:$port/s/${item.token}")
+        if (pip != null) out.add(LinkUrl("公网 IPv4", "http://$pip:$port/s/${item.token}", Channel.V4))
         return out
     }
 
@@ -333,6 +400,14 @@ class LinkShareServer(port: Int) {
             val item = items.firstOrNull { it.token == token }
             if (item == null) {
                 req.html(404, page("链接无效", "<p class=\"mut\">这条直链不存在，可能已被删除。</p>"))
+                return
+            }
+            // 逐路开关：这条链接只在被放行的那条通道上响应
+            val channel = channelOfIp(ip)
+            if (!item.open(channel)) {
+                val why = if (!item.enabled) "分享者关闭了这条直链。"
+                else "分享者关掉了「${channel.tag}」这一路，换成别的地址再试。"
+                req.html(403, page(if (item.enabled) "这个地址已关闭" else "链接已被关闭", "<p class=\"mut\">$why</p>"))
                 return
             }
             when {
@@ -744,7 +819,11 @@ object LinkStore {
                     code = p[4],
                     expireAt = p[5].toLongOrNull() ?: 0L,
                     enabled = p[6] == "1",
-                    createdAt = p[7].toLongOrNull() ?: System.currentTimeMillis()
+                    createdAt = p[7].toLongOrNull() ?: System.currentTimeMillis(),
+                    // 旧存档没有这三段，缺省全开
+                    openV4 = p.getOrNull(8)?.let { it != "0" } ?: true,
+                    openV6 = p.getOrNull(9)?.let { it != "0" } ?: true,
+                    openLan = p.getOrNull(10)?.let { it != "0" } ?: true
                 )
             }
         }.getOrDefault(emptyList())
@@ -756,7 +835,10 @@ object LinkStore {
                 listOf(
                     item.token, encode(item.target.absolutePath), encode(item.name),
                     if (item.isDir) "1" else "0", item.code, item.expireAt.toString(),
-                    if (item.enabled) "1" else "0", item.createdAt.toString()
+                    if (item.enabled) "1" else "0", item.createdAt.toString(),
+                    if (item.openV4) "1" else "0",
+                    if (item.openV6) "1" else "0",
+                    if (item.openLan) "1" else "0"
                 ).joinToString("|")
             }
             java.nio.file.Files.write(file, text.toByteArray(Charsets.UTF_8))
