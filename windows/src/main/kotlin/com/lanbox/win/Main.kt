@@ -78,6 +78,7 @@ import javax.swing.JTextField
 import javax.swing.SwingUtilities
 import javax.swing.Timer
 import javax.swing.UIManager
+import javax.imageio.ImageIO
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
@@ -238,6 +239,10 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
 
     init {
         defaultCloseOperation = EXIT_ON_CLOSE
+        // 窗口图标（任务栏 / Alt+Tab / 标题栏）与托盘图标统一用品牌图标
+        runCatching {
+            setIconImages(listOf(brandIcon(256), brandIcon(64), brandIcon(48), brandIcon(32), brandIcon(16)))
+        }
         // 窗口大小按屏幕可用区域自适应，小屏不溢出、大屏不显得太小
         val screen = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
         val winW = (screen.width * 0.90).toInt().coerceIn(1080, 1720)
@@ -267,7 +272,7 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
     /** 托盘图标：右击有菜单，左键双击回到窗口；没桌面环境时静默跳过 */
     fun installTray() {
         if (!SystemTray.isSupported() || tray != null) return
-        val img = runCatching { trayImage() }.getOrNull() ?: return
+        val img = runCatching { brandIcon(32) }.getOrNull() ?: return
         val popup = PopupMenu()
         val open = MenuItem("打开面板")
         open.addActionListener { showFromTray() }
@@ -322,20 +327,39 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
         }
     }
 
-    /** 托盘图标：深色圆角底 + 青色盒盖，靠代码画，不依赖外部图片 */
-    private fun trayImage(): BufferedImage {
-        val size = 32
+    /** 托盘图标 / 窗口图标：优先用打包进 jar 的 icon.png（品牌图标），缺失时退回代码绘制 */
+    private fun brandIcon(dim: Int): BufferedImage {
+        runCatching {
+            javaClass.getResourceAsStream("/icon.png")?.use { ins ->
+                ImageIO.read(ins)?.let { src ->
+                    val img = BufferedImage(dim, dim, BufferedImage.TYPE_INT_ARGB)
+                    val g2 = img.createGraphics()
+                    g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+                    g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+                    g2.drawImage(src, 0, 0, dim, dim, null)
+                    g2.dispose()
+                    return img
+                }
+            }
+        }
+        return trayImage(dim)
+    }
+
+    /** 兜底托盘图标：深色圆角底 + 青色盒盖，靠代码画，不依赖外部图片 */
+    private fun trayImage(size: Int = 32): BufferedImage {
+        val k = size / 32.0
+        fun s(v: Int) = Math.round(v * k).toInt()
         val img = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
         val g = img.createGraphics()
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
         g.color = Color(0x0B, 0x1A, 0x2E)
-        g.fillRoundRect(0, 0, size, size, 10, 10)
+        g.fillRoundRect(0, 0, size, size, s(10), s(10))
         g.color = Color(0x35, 0xD6, 0xE8)
-        g.fillRoundRect(6, 12, 20, 13, 4, 4)
+        g.fillRoundRect(s(6), s(12), s(20), s(13), s(4), s(4))
         g.color = Color(0x0B, 0x1A, 0x2E)
-        g.fillRect(6, 17, 20, 3)
+        g.fillRect(s(6), s(17), s(20), Math.max(1, s(3)))
         g.color = Color(0x8A, 0xE6, 0xF2)
-        g.fillRoundRect(10, 6, 12, 5, 3, 3)
+        g.fillRoundRect(s(10), s(6), s(12), s(5), s(3), s(3))
         g.dispose()
         return img
     }

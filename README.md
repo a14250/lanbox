@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-2ea44f)
 ![Kotlin](https://img.shields.io/badge/Kotlin-1.9.24-7F52FF)
 
-> Windows 端 v3.7.5，Android 端 v2.9.2，直链盒子 v1.5。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
+> Windows 端 v3.7.6，Android 端 v2.9.2，直链盒子 v1.5。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
 
 ---
 
@@ -20,7 +20,7 @@
 
 <table>
 <tr>
-<td align="center"><img src="docs/screenshots/windows-link.png" width="560"><br/><sub>Windows v3.7.5 · 公网直链：单文件或文件夹生成 IPv6 / IPv4 地址，令牌 + 提取码 + 有效期，每条地址可单独开关并实时标出可达 / 不可达</sub></td>
+<td align="center"><img src="docs/screenshots/windows-link.png" width="560"><br/><sub>Windows v3.7.6 · 公网直链：单文件或文件夹生成 IPv6 / IPv4 地址，令牌 + 提取码 + 有效期，每条地址可单独开关并实时标出可达 / 不可达</sub></td>
 <td align="center"><img src="docs/screenshots/android-add-server.png" width="260"><br/><sub>添加服务器：FTP / FTPS / SMB 共用一个弹窗，端口跟协议走</sub></td>
 </tr>
 </table>
@@ -178,7 +178,7 @@ gradle assembleRelease
 
 | 平台 | 版本 | 安装包 |
 | --- | --- | --- |
-| Windows | v3.7.5 | [LanBox-Windows-v3.7.5-exe-x64.zip](../../releases/download/windows-v3.7.5/LanBox-Windows-v3.7.5-exe-x64.zip) |
+| Windows | v3.7.6 | [LanBox-Windows-v3.7.6-exe-x64.zip](../../releases/download/windows-v3.7.6/LanBox-Windows-v3.7.6-exe-x64.zip) |
 | Android · 直链盒子 | v1.5 | [LinkBox-Android-v1.5.apk](../../releases/download/android-link-v1.5/LinkBox-Android-v1.5.apk) |
 | Android · 文件盒子 | v2.9.2 | [LanBox-Android-v2.9.2.apk](../../releases/download/android-v2.9.2/LanBox-Android-v2.9.2.apk) |
 

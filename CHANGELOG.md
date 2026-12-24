@@ -2,6 +2,16 @@
 
 版本号规则：Windows 端 `3.x`、Android 端 `2.x`，直链盒子 `1.x`，功能同步迭代但分开编号。
 
+## Windows v3.7.6
+
+**修复：exe / 任务栏 / 标题栏 / 托盘全都没有品牌图标（显示成 Java 默认图标）**
+
+- 新增 `windows/src/main/resources/icon.png`（1024×1024 品牌图标：深海军蓝圆角底 + 青色盒子）并打进 `LanBoxWin.jar`
+- `MainFrame` 启动时 `setIconImages(256 / 64 / 48 / 32 / 16)`，任务栏、Alt+Tab、标题栏图标统一；托盘 `installTray()` 改用 `brandIcon(32)`，读不到资源时才回退到原先的代码绘制图
+- `brandIcon(dim)` 从 jar 内 `/icon.png` 高质量缩放到目标尺寸；`trayImage(size)` 改为等比缩放版本（原来写死 32px）
+- 打包：jpackage 首次带上 `--icon 文件盒子.ico`（16/24/32/48/64/128/256 多尺寸，32 位带 Alpha），exe 资源段内嵌自定义图标组，校验 `ExtractAssociatedIcon` 取回 32×32 品牌图标
+- 构建：Windows v3.7.6 绿色包（`LanBox-Windows-v3.7.6-exe-x64.zip`），`app-version 3.7.6`
+
 ## 直链盒子 Android v1.5（versionCode 6）
 
 **新增：IPv4（公网 / 局域网）地址加回来；可达性探测改为并行 + 独立循环，修掉「检测中…」卡死**
