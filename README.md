@@ -20,6 +20,7 @@
 
 <table>
 <tr>
+<td align="center"><img src="docs/screenshots/windows-link.png" width="560"><br/><sub>Windows v3.7.3 · 公网直链：单文件或文件夹生成 IPv6 / IPv4 地址，令牌 + 提取码 + 有效期，每条地址可单独开关</sub></td>
 <td align="center"><img src="docs/screenshots/android-add-server.png" width="260"><br/><sub>添加服务器：FTP / FTPS / SMB 共用一个弹窗，端口跟协议走</sub></td>
 </tr>
 </table>
@@ -150,7 +151,7 @@ gradle assembleRelease
 
 | 平台 | 版本 | 安装包 |
 | --- | --- | --- |
-| Windows | v3.7.2 | [LanBox-Windows-v3.7.2-exe-x64.zip](../../releases/download/windows-v3.7.2/LanBox-Windows-v3.7.2-exe-x64.zip) |
+| Windows | v3.7.3 | [LanBox-Windows-v3.7.3-exe-x64.zip](../../releases/download/windows-v3.7.3/LanBox-Windows-v3.7.3-exe-x64.zip) |
 | Android | v2.9.2 | [LanBox-Android-v2.9.2.apk](../../releases/download/android-v2.9.2/LanBox-Android-v2.9.2.apk) |
 
 - Windows：免安装，解压后运行 `文件盒子.exe`，内置运行时，支持 Windows 10 / 11
