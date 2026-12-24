@@ -386,22 +386,29 @@ class LinkShareServer(port: Int) {
     }
 
     /**
-     * 本机全部全局 IPv6 候选地址（界面把每一条都列出来，并逐条探测可达性：绿=可达 / 红=不可达）。
-     * 与出口一致的那条标「出口」；其它标「非出口」——运营商一般只放行出口那条，非出口的从外面连不上。
+     * 本机所有能对外发的地址，界面逐条探测可达性（绿=可达 / 红=不可达）：
+     * 公网 IPv6 全部候选（出口那条排最前、后面带「·出口」）→ 公网 IPv4 → 局域网 IPv4。
      */
-    fun allV6(item: LinkItem): List<LinkUrl> {
+    fun allUrls(item: LinkItem): List<LinkUrl> {
         val out = ArrayList<LinkUrl>()
         val pub6 = PublicNet.publicIpv6()
-        PublicNet.globalIpv6().forEach { v6 ->
-            val egress = pub6 != null && v6.address.equals(pub6, true)
-            out.add(
-                LinkUrl(
-                    if (egress) "公网 IPv6·出口" else "公网 IPv6·非出口",
-                    "http://[${v6.address}]:$port/s/${item.token}",
-                    Channel.V6
+        PublicNet.globalIpv6()
+            .sortedBy { !(pub6 != null && it.address.equals(pub6, true)) }
+            .forEach { v6 ->
+                val egress = pub6 != null && v6.address.equals(pub6, true)
+                out.add(
+                    LinkUrl(
+                        if (egress) "公网 IPv6·出口" else "公网 IPv6",
+                        "http://[${v6.address}]:$port/s/${item.token}",
+                        Channel.V6
+                    )
                 )
-            )
+            }
+        PublicNet.publicIpv4()?.let { pip ->
+            out.add(LinkUrl("公网 IPv4", "http://$pip:$port/s/${item.token}", Channel.V4))
         }
+        val lan = PublicNet.localIpv4()
+        out.add(LinkUrl("局域网 IPv4", "http://$lan:$port/s/${item.token}", Channel.LAN))
         return out
     }
 
@@ -1078,29 +1085,24 @@ object PublicNet {
         (b[8].toInt() and 0x02) != 0
     }.getOrDefault(false)
 
-    /** 本机内网 IPv4：优先 Wi-Fi / 以太网口的私有地址 */
-    /** 出口 IPv6：问回显服务拿到的那个地址，才是运营商真正路由出去的那一条 */
+    /** 出口 IPv6：依次问几家回显服务，拿到运营商真正路由出去的那一条；全不通返回 null（60 秒内不重复试） */
     fun publicIpv6(force: Boolean = false): String? {
         val now = System.currentTimeMillis()
-        if (!force && cachedPublic6 != null && now - cachedAt6 < 10 * 60_000L) return cachedPublic6
-        val ip = runCatching {
-            val conn = (URL("https://ipv6.icanhazip.com/").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 6000
-                readTimeout = 6000
-                setRequestProperty("User-Agent", "LanBoxLink/1.2")
-            }
-            try {
-                if (conn.responseCode !in 200..299) return@runCatching null
-                conn.inputStream.bufferedReader().readText().trim().ifBlank { null }
-            } finally {
-                runCatching { conn.disconnect() }
-            }
-        }.getOrNull()?.takeIf { it.contains(':') && !it.startsWith("127.") }
-        if (ip != null) {
-            cachedPublic6 = ip
-            cachedAt6 = now
+        if (!force) {
+            cachedPublic6?.let { if (now - cachedAt6 < 10 * 60_000L) return it }
+            if (now - lastFail6 < 60_000L) return null
         }
-        return ip
+        for (u in ECHO6) {
+            val ip = echo(u, true)
+            if (ip != null) {
+                cachedPublic6 = ip
+                cachedAt6 = now
+                return ip
+            }
+        }
+        lastFail6 = now
+        if (force) cachedPublic6 = null
+        return null
     }
 
     fun localIpv4(): String = runCatching {
@@ -1121,35 +1123,62 @@ object PublicNet {
         fallback
     }.getOrDefault("127.0.0.1")
 
-    private var cachedPublic4: String? = null
-    private var cachedAt = 0L
-    private var cachedPublic6: String? = null
-    private var cachedAt6 = 0L
+    @Volatile private var cachedPublic4: String? = null
+    @Volatile private var cachedAt = 0L
+    @Volatile private var lastFail4 = 0L
+    @Volatile private var cachedPublic6: String? = null
+    @Volatile private var cachedAt6 = 0L
+    @Volatile private var lastFail6 = 0L
 
-    /** 出口 IPv4：问一个回显服务（走 v4 才拿得到 v4 地址）；查不到返回 null，界面直说不猜 */
+    // 出口回显服务：一家不通换下一家（只走对应地址族的域名）
+    private val ECHO6 = listOf(
+        "https://ipv6.icanhazip.com/",
+        "https://api6.ipify.org/",
+        "https://v6.ident.me/",
+        "https://ipv6.ip.sb/ip"
+    )
+    private val ECHO4 = listOf(
+        "https://ipv4.icanhazip.com/",
+        "https://api.ipify.org/",
+        "https://ipv4.ident.me/",
+        "https://ipv4.ip.sb/ip"
+    )
+
+    private fun echo(url: String, v6: Boolean): String? = runCatching {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 3500
+            readTimeout = 3500
+            requestMethod = "GET"
+            setRequestProperty("User-Agent", "LanBoxLink/1.5")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val t = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+            if (v6) t.takeIf { it.contains(':') && it.length <= 45 && it.none { c -> c == ' ' || c == '<' || c == '\n' } }
+            else t.takeIf { it.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }.getOrNull()
+
+    /** 出口 IPv4：同上，问几家回显服务；全不通返回 null（界面直说，不猜） */
     fun publicIpv4(force: Boolean = false): String? {
         val now = System.currentTimeMillis()
-        if (!force && cachedPublic4 != null && now - cachedAt < 10 * 60_000L) return cachedPublic4
-        val ip = runCatching {
-            val url = URL("https://ipv4.icanhazip.com/")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 6000
-                readTimeout = 6000
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "LanBoxLink/1.0")
-            }
-            try {
-                if (conn.responseCode !in 200..299) return@runCatching null
-                conn.inputStream.bufferedReader().readText().trim().ifBlank { null }
-            } finally {
-                runCatching { conn.disconnect() }
-            }
-        }.getOrNull()?.takeIf { it.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) }
-        if (ip != null) {
-            cachedPublic4 = ip
-            cachedAt = now
+        if (!force) {
+            cachedPublic4?.let { if (now - cachedAt < 10 * 60_000L) return it }
+            if (now - lastFail4 < 60_000L) return null
         }
-        return ip
+        for (u in ECHO4) {
+            val ip = echo(u, false)
+            if (ip != null) {
+                cachedPublic4 = ip
+                cachedAt = now
+                return ip
+            }
+        }
+        lastFail4 = now
+        if (force) cachedPublic4 = null
+        return null
     }
 }
 

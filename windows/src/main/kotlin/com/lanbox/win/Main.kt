@@ -86,7 +86,8 @@ fun main(args: Array<String>) {
     if (args.firstOrNull() == "--shot-link") {
         val outPng = args.getOrNull(1) ?: "D:\\文件盒子\\link-shot.png"
         System.setProperty("sun.java2d.uiScale", "1")
-        val srv = LinkShareServer(9334)
+        val shotPort = args.getOrNull(3)?.toIntOrNull() ?: 9334
+        val srv = LinkShareServer(shotPort)
         srv.start()
         val file = File("D:\\文件盒子\\linktest\\hello.txt")
         val dir = File("D:\\文件盒子\\linktest")
@@ -94,12 +95,13 @@ fun main(args: Array<String>) {
         srv.create(dir, "5678", 0L).also { it.openV6 = false }
         SwingUtilities.invokeAndWait {
             val dlg = com.lanbox.win.ui.PublicLinkDialog(
-                javax.swing.JPanel(), { 9334 }, { srv }, { }
+                javax.swing.JPanel(), { shotPort }, { srv }, { }
             )
             dlg.setLocation(40, 40)
             dlg.isVisible = true
         }
-        Thread.sleep(1200)
+        val waitMs = args.getOrNull(2)?.toLongOrNull() ?: 1200L
+        Thread.sleep(waitMs)
         SwingUtilities.invokeAndWait {
             val dlg = java.awt.Window.getWindows().filterIsInstance<java.awt.Dialog>()
                 .firstOrNull { it.title == "公网直链" }
@@ -116,6 +118,18 @@ fun main(args: Array<String>) {
         srv.stop()
         kotlin.system.exitProcess(0)
         return
+    }
+    // --probe-urls <url>...：命令行测各地址可达性（自检用，不开界面）
+    val pu = args.indexOfFirst { it.equals("--probe-urls", true) }
+    if (pu >= 0) {
+        println("PUB6=" + com.lanbox.win.net.PublicNet.publicIpv6())
+        println("PUB4=" + com.lanbox.win.net.PublicNet.publicIpv4())
+        println("IPS=" + com.lanbox.win.net.PublicNet.globalIpv6().joinToString(",") { it.address })
+        args.drop(pu + 1).filter { it.startsWith("http") }.forEach { u ->
+            val r = com.lanbox.win.net.Reach.ping(u)
+            println("PROBE ok=${r.ok} ms=${r.ms} note=${r.note} host=${com.lanbox.win.net.Reach.hostOf(u)} ping=${com.lanbox.win.net.Reach.pingUrl(u)}")
+        }
+        kotlin.system.exitProcess(0)
     }
     // --selftest-link <路径> [端口]：内部自检（不开界面，起直链服务后把各场景的令牌打出来）
     val st = args.indexOfFirst { it.equals("--selftest-link", true) }

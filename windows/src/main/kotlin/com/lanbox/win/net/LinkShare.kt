@@ -7,11 +7,13 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -127,6 +129,46 @@ fun channelOfIp(rawIp: String): Channel {
     return Channel.V4
 }
 
+/** 一次下载留痕：谁、从哪条通道来、下的是哪个文件、多少字节、是不是分片请求 */
+class DlRecord(
+    val at: Long,
+    val ip: String,
+    val channel: Channel,
+    val ua: String,
+    val name: String,
+    val bytes: Long,
+    val partial: Boolean,
+    /** 文件 / 打包 */
+    val kind: String
+)
+
+/** 从 User-Agent 里粗暴但够用地猜出「什么设备 + 什么客户端」，两端界面共用这一套文案 */
+fun deviceOf(ua: String): String {
+    if (ua.isBlank()) return "未知设备"
+    val s = ua.lowercase(Locale.US)
+    val os = when {
+        s.contains("android") -> "Android"
+        s.contains("iphone") || s.contains("ipad") || s.contains("ios") -> "iOS"
+        s.contains("windows") -> "Windows"
+        s.contains("mac os") || s.contains("macintosh") -> "macOS"
+        s.contains("linux") -> "Linux"
+        else -> ""
+    }
+    val app = when {
+        s.contains("micromessenger") -> "微信"
+        s.contains("edg/") -> "Edge"
+        s.contains("firefox/") -> "Firefox"
+        s.contains("chrome/") || s.contains("crios/") -> "Chrome"
+        s.contains("safari/") -> "Safari"
+        s.contains("curl/") -> "curl"
+        s.contains("wget") -> "wget"
+        s.contains("okhttp") -> "OkHttp"
+        s.contains("dalvik") -> "App"
+        else -> ""
+    }
+    return listOf(app, os).filter { it.isNotEmpty() }.joinToString(" · ").ifEmpty { "其他客户端" }
+}
+
 class LinkShareServer(port: Int) {
 
     @Volatile
@@ -189,10 +231,56 @@ class LinkShareServer(port: Int) {
     }
 
     fun remove(item: LinkItem) {
+        synchronized(dlLock) { dls.remove(item.token) }
+        runCatching { LinkStore.saveDownloads(snapshotDls()) }
         items.remove(item)
     }
 
     /** 停止监听但保留任务列表（重新 start 后原链接继续可用） */
+    // ---------------- 下载记录 ----------------
+
+    private val dlLock = Any()
+    private val dls = HashMap<String, MutableList<DlRecord>>()
+    private val dlKeep = 60
+
+    private fun snapshotDls(): Map<String, List<DlRecord>> =
+        synchronized(dlLock) { dls.mapValues { it.value.toList() } }
+
+    fun loadDls(all: Map<String, List<DlRecord>>) {
+        synchronized(dlLock) {
+            dls.clear()
+            all.forEach { (k, v) -> dls[k] = v.toMutableList() }
+        }
+    }
+
+    private fun logDl(item: LinkItem, req: Req, name: String, bytes: Long, partial: Boolean, kind: String) {
+        val rec = DlRecord(
+            at = System.currentTimeMillis(),
+            ip = req.ip.substringBefore('%'),
+            channel = channelOfIp(req.ip),
+            ua = req.header("user-agent"),
+            name = name,
+            bytes = bytes,
+            partial = partial,
+            kind = kind
+        )
+        synchronized(dlLock) {
+            val list = dls.getOrPut(item.token) { ArrayList() }
+            list.add(rec)
+            while (list.size > dlKeep) list.removeAt(0)
+        }
+        runCatching { LinkStore.saveDownloads(snapshotDls()) }
+    }
+
+    /** 某条直链的下载记录，最新在前 */
+    fun downloads(item: LinkItem): List<DlRecord> =
+        synchronized(dlLock) { (dls[item.token] ?: emptyList()).sortedByDescending { it.at } }
+
+    fun clearDownloads(item: LinkItem) {
+        synchronized(dlLock) { dls.remove(item.token) }
+        runCatching { LinkStore.saveDownloads(snapshotDls()) }
+    }
+
     fun stop() {
         running = false
         sockets.forEach { runCatching { it.close() } }
@@ -202,6 +290,7 @@ class LinkShareServer(port: Int) {
     }
 
     fun start(): Boolean {
+        runCatching { loadDls(LinkStore.loadDownloads()) }
         if (running) return true
         lastError = null
         boundV4 = false
@@ -280,8 +369,12 @@ class LinkShareServer(port: Int) {
             val lan = PublicNet.localIpv4()
             out.add(LinkUrl("局域网 IPv4", "http://$lan:$port/s/${item.token}", Channel.LAN))
         }
-        PublicNet.globalIpv6().take(2).forEachIndexed { i, v6 ->
-            val tag = if (i == 0) "公网 IPv6" else "公网 IPv6（备用）"
+        // 运营商出口那条排最前并标「出口」；没探到出口就按网卡顺序把全局地址全列出来，界面逐条实测标红绿
+        val egress = PublicNet.cachedIpv6()
+        val v6s = PublicNet.globalIpv6().sortedBy { if (egress != null && it.address.equals(egress, true)) 0 else 1 }
+        v6s.forEach { v6 ->
+            val isEgress = egress != null && v6.address.equals(egress, true)
+            val tag = if (isEgress) "公网 IPv6·出口" else "公网 IPv6"
             out.add(LinkUrl(tag, "http://[${v6.address}]:$port/s/${item.token}", Channel.V6))
         }
         val pip = PublicNet.publicIpv4()
@@ -462,13 +555,13 @@ class LinkShareServer(port: Int) {
 
             when (verb) {
                 "" -> entry(req, item)
-                "dl" -> if (item.isDir) req.html(404, page("不是文件", "")) else sendFile(req, item.target, item.name)
+                "dl" -> if (item.isDir) req.html(404, page("不是文件", "")) else sendFile(req, item, item.target, item.name)
                 "f" -> {
                     val f = resolveChild(item, req.q("p"))
                     if (f == null || !f.isFile || !inside(item.target, f)) {
                         req.html(404, page("文件不存在", "<p class=\"mut\">它可能被移走或删除了。</p>"))
                     } else {
-                        sendFile(req, f, f.name)
+                        sendFile(req, item, f, f.name)
                     }
                 }
 
@@ -503,7 +596,7 @@ class LinkShareServer(port: Int) {
             return
         }
         if (!item.isDir) {
-            sendFile(req, item.target, item.name)
+            sendFile(req, item, item.target, item.name)
             return
         }
         val rel = req.q("p").trim('/')
@@ -557,7 +650,7 @@ class LinkShareServer(port: Int) {
 
     // ---------------- 文件 / 打包 ----------------
 
-    private fun sendFile(req: Req, file: File, name: String) {
+    private fun sendFile(req: Req, item: LinkItem?, file: File, name: String) {
         val total = file.length()
         var start = 0L
         var end = total - 1
@@ -600,6 +693,7 @@ class LinkShareServer(port: Int) {
             }
             req.out.flush()
         }
+        if (item != null) logDl(item, req, name, if (total == 0L) 0L else end - start + 1, partial, "文件")
     }
 
     private fun sendZip(req: Req, dir: File, item: LinkItem) {
@@ -618,6 +712,7 @@ class LinkShareServer(port: Int) {
         val chunked = ChunkedOutput(req.out)
         val buffered = BufferedOutputStream(chunked, 128 * 1024)
         val zos = ZipOutputStream(buffered, Charsets.UTF_8)
+        var zipped = 0L
         val base = dir
         val prefix = if (dir == item.target) item.name else dir.name
         try {
@@ -626,6 +721,7 @@ class LinkShareServer(port: Int) {
                 val rel = f.relativeTo(base).path.replace(File.separatorChar, '/')
                 zos.putNextEntry(ZipEntry("$prefix/$rel"))
                 FileInputStream(f).use { it.copyTo(zos, 64 * 1024) }
+                zipped += f.length()
                 zos.closeEntry()
             }
         } catch (e: Exception) {
@@ -635,6 +731,7 @@ class LinkShareServer(port: Int) {
             runCatching { buffered.flush() }
             runCatching { chunked.finish() }
         }
+        logDl(item, req, zipName, zipped, false, "打包")
     }
 
     // ---------------- 工具 ----------------
@@ -845,6 +942,52 @@ object LinkStore {
         }
     }
 
+    private val dlFile: java.nio.file.Path
+        get() = file.resolveSibling("downloads.dat")
+
+    fun saveDownloads(all: Map<String, List<DlRecord>>) {
+        runCatching {
+            val sb = StringBuilder()
+            all.forEach { (token, list) ->
+                list.forEach { r ->
+                    sb.append(
+                        listOf(
+                            token, r.at.toString(), r.ip, r.channel.name,
+                            encode(r.ua), encode(r.name), r.bytes.toString(),
+                            if (r.partial) "1" else "0", encode(r.kind)
+                        ).joinToString("|")
+                    ).append('\n')
+                }
+            }
+            java.nio.file.Files.write(dlFile, sb.toString().toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    fun loadDownloads(): Map<String, List<DlRecord>> {
+        if (!java.nio.file.Files.exists(dlFile)) return emptyMap()
+        return runCatching {
+            val out = LinkedHashMap<String, MutableList<DlRecord>>()
+            java.nio.file.Files.readAllLines(dlFile, Charsets.UTF_8).forEach { line ->
+                val p = line.split("|")
+                if (p.size < 9) return@forEach
+                val ch = runCatching { Channel.valueOf(p[3]) }.getOrDefault(Channel.LAN)
+                out.getOrPut(p[0]) { ArrayList() }.add(
+                    DlRecord(
+                        at = p[1].toLongOrNull() ?: 0L,
+                        ip = p[2],
+                        channel = ch,
+                        ua = decode(p[4]),
+                        name = decode(p[5]),
+                        bytes = p[6].toLongOrNull() ?: 0L,
+                        partial = p[7] == "1",
+                        kind = decode(p[8])
+                    )
+                )
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
     private fun encode(s: String): String =
         java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray(Charsets.UTF_8))
 
@@ -903,6 +1046,62 @@ object PublicNet {
 
     fun localIpv4(): String = FtpServer.localAddress()
 
+    // ---------------- 出口 IPv6：判断某条 IPv6 是不是运营商出口那条 ----------------
+    // 只认回显服务给的答案；全不通就返回 null（界面写「出口未确认」，不猜）
+
+    @Volatile private var cachedPublic6: String? = null
+    @Volatile private var cachedAt6 = 0L
+    @Volatile private var lastFail6 = 0L
+
+    private val ECHO6 = listOf(
+        "https://ipv6.icanhazip.com/",
+        "https://api6.ipify.org/",
+        "https://v6.ident.me/",
+        "https://ipv6.ip.sb/ip"
+    )
+
+    private fun echoV6(url: String): String? = runCatching {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 3500
+            readTimeout = 3500
+            requestMethod = "GET"
+            setRequestProperty("User-Agent", "LanBoxLink probe")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val t = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+            t.takeIf { it.contains(':') && it.length <= 45 && it.none { c -> c == ' ' || c == '<' || c == '\n' } }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }.getOrNull()
+
+    /** 出口 IPv6：依次问几家回显服务；10 分钟内复用，全不通 60 秒内不重复试 */
+    fun publicIpv6(force: Boolean = false): String? {
+        val now = System.currentTimeMillis()
+        if (!force) {
+            cachedPublic6?.let { if (now - cachedAt6 < 10 * 60_000L) return it }
+            if (now - lastFail6 < 60_000L) return null
+        }
+        for (u in ECHO6) {
+            val ip = echoV6(u)
+            if (ip != null) {
+                cachedPublic6 = ip
+                cachedAt6 = now
+                return ip
+            }
+        }
+        lastFail6 = now
+        if (force) cachedPublic6 = null
+        return null
+    }
+
+    /** 只读缓存：给界面线程用，不发网络请求（后台探测线程会去刷新） */
+    fun cachedIpv6(): String? {
+        val v = cachedPublic6 ?: return null
+        return if (System.currentTimeMillis() - cachedAt6 < 10 * 60_000L) v else null
+    }
+
     private var cachedPublic4: String? = null
     private var cachedAt = 0L
 
@@ -916,6 +1115,50 @@ object PublicNet {
             cachedAt = now
         }
         return ip
+    }
+}
+
+// ---------------- 可达性探测 ----------------
+
+/**
+ * 从本机经某条链地址请求一次 /ping：真正走一遍 TCP + HTTP，能拿到 200 才算「这条地址上服务在应答」。
+ * 跟安卓直链盒子的 Reach 同一套实现。
+ */
+object Reach {
+    class Result(val ok: Boolean, val ms: Long, val note: String)
+
+    /** http://[240e:..]:9334/s/令牌 → http://[240e:..]:9334/ping */
+    fun pingUrl(linkUrl: String): String = linkUrl.substringBefore("/s/").trimEnd('/') + "/ping"
+
+    /** 从链接里取出主机地址（IPv6 去掉方括号，IPv4 去掉端口） */
+    fun hostOf(linkUrl: String): String {
+        val authority = linkUrl.substringAfter("://").substringBefore("/")
+        return if (authority.startsWith("[")) authority.substringAfter("[").substringBefore("]")
+        else authority.substringBefore(":")
+    }
+
+    fun ping(linkUrl: String, timeoutMs: Int = 2500): Result {
+        val t0 = System.nanoTime()
+        fun spent() = (System.nanoTime() - t0) / 1_000_000
+        return try {
+            val c = URL(pingUrl(linkUrl)).openConnection() as HttpURLConnection
+            c.connectTimeout = timeoutMs
+            c.readTimeout = timeoutMs
+            c.useCaches = false
+            c.setRequestProperty("User-Agent", "LanBoxLink probe")
+            try {
+                val code = c.responseCode
+                val body = if (code == 200) c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } else ""
+                if (code == 200 && body.contains("\"ok\":true")) Result(true, spent(), "")
+                else Result(false, spent(), "应答异常 $code")
+            } finally {
+                runCatching { c.disconnect() }
+            }
+        } catch (e: java.net.SocketTimeoutException) {
+            Result(false, spent(), "超时无应答")
+        } catch (e: Exception) {
+            Result(false, spent(), "连不上")
+        }
     }
 }
 

@@ -79,6 +79,9 @@ import com.lanbox.link.net.Reach
 import com.lanbox.link.net.sizeText
 import com.lanbox.link.net.timeText
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -304,7 +307,7 @@ private fun App() {
             val ls = srv.list()
             links = ls
             withContext(Dispatchers.IO) {
-                addrMap = ls.associate { it.token to srv.allV6(it) }
+                addrMap = ls.associate { it.token to srv.allUrls(it) }
                 recMap = ls.associate { it.token to srv.downloads(it) }
                 ipv4 = PublicNet.localIpv4()
                 pubV4 = PublicNet.publicIpv4()
@@ -321,37 +324,46 @@ private fun App() {
         }
     }
 
-    // 可达性探测：生成直链后立刻测一轮，之后每 4 秒复测一次；每条地址各自标绿（可达）/ 标红（不可达）
-    LaunchedEffect(probeKey, tick / 4) {
-        val srv = LinkHub.server
-        if (srv == null || !srv.running) {
-            probes = emptyMap()
-            return@LaunchedEffect
-        }
-        val urls = withContext(Dispatchers.IO) {
-            srv.list().flatMap { srv.allV6(it) }.map { it.url }.distinct()
-        }
-        if (urls.isEmpty()) {
-            probes = emptyMap()
-            return@LaunchedEffect
-        }
-        // 老结果先留着（复测时不闪「检测中」），只给新出现的地址补一个占位
-        val known = probes
-        if (urls.any { known[it] == null }) {
-            probes = urls.associateWith { known[it] ?: ProbeUi(null, "检测中…") }
-        }
-        probes = withContext(Dispatchers.IO) {
-            val egress = PublicNet.publicIpv6()
-            urls.associateWith { u ->
-                val r = Reach.ping(u)
-                val host = Reach.hostOf(u)
-                when {
-                    !r.ok -> ProbeUi(false, "不可达 · " + r.note)
-                    egress != null && !host.equals(egress, true) -> ProbeUi(false, "不可达 · 不是出口地址")
-                    egress == null -> ProbeUi(true, "可达 · ${r.ms} ms（出口未确认）")
-                    else -> ProbeUi(true, "可达 · ${r.ms} ms")
+    // 可达性探测：进页面先测一轮、生成直链后立刻重测，之后每 5 秒复测一轮。
+    // 每条地址并行测（各自 2.5 秒超时），一轮最多 2.5 秒；不再挂在 tick 上，避免测到一半被取消。
+    LaunchedEffect(probeKey) {
+        while (true) {
+            val srv = LinkHub.server
+            if (srv == null || !srv.running) {
+                if (probes.isNotEmpty()) probes = emptyMap()
+            } else {
+                val rows: List<LinkUrl> = withContext(Dispatchers.IO) {
+                    srv.list().flatMap { srv.allUrls(it) }
+                }.distinctBy { it.url }
+                if (rows.isEmpty()) {
+                    if (probes.isNotEmpty()) probes = emptyMap()
+                } else {
+                    val known = probes
+                    if (rows.any { known[it.url] == null }) {
+                        probes = rows.associate { it.url to (known[it.url] ?: ProbeUi(null, "检测中…")) }
+                    }
+                    val egress = withContext(Dispatchers.IO) { PublicNet.publicIpv6() }
+                    val fresh = coroutineScope {
+                        rows.map { lu ->
+                            async(Dispatchers.IO) {
+                                val r = Reach.ping(lu.url)
+                                val host = Reach.hostOf(lu.url)
+                                lu.url to when {
+                                    !r.ok -> ProbeUi(false, "不可达 · " + r.note)
+                                    // 只有公网 IPv6 要看出口：能应答但不是运营商出口那条，外面照样连不上
+                                    lu.channel == Channel.V6 && egress != null && !host.equals(egress, true) ->
+                                        ProbeUi(false, "不可达 · 不是出口地址")
+                                    lu.channel == Channel.LAN -> ProbeUi(true, "可达 · ${r.ms} ms（仅局域网）")
+                                    lu.channel == Channel.V6 && egress == null -> ProbeUi(true, "可达 · ${r.ms} ms（出口未确认）")
+                                    else -> ProbeUi(true, "可达 · ${r.ms} ms")
+                                }
+                            }
+                        }.awaitAll()
+                    }.toMap()
+                    probes = fresh
                 }
             }
+            delay(5000)
         }
     }
 
@@ -383,7 +395,7 @@ private fun App() {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("直链盒子", color = TEXT_MAIN, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                    Tag("单个文件或文件夹 · 令牌 + 提取码 + 有效期 · 只发 IPv6 · 自动测可达性")
+                    Tag("单个文件或文件夹 · 令牌 + 提取码 + 有效期 · IPv4 / IPv6 · 自动测可达性")
                 }
                 Box(
                     Modifier
@@ -428,10 +440,14 @@ private fun App() {
                         if (v6.isEmpty()) "没有（这个网络拿不到 IPv6，直链出不去）"
                         else "${v6.size} 个 · 卡片里逐条标可达 / 不可达"
                     )
+                    StatusLine(
+                        "公网 IPv4",
+                        (pubV4 ?: "没探测到") + "（要在路由器做端口映射或 DMZ 才能从外面连）"
+                    )
                     if (v6.isEmpty()) {
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "手机端只走 IPv6：连的 Wi-Fi / 蜂窝网不给全局 IPv6 时，直链在外面打不开。换到有 IPv6 的网络再试。",
+                            "当前网络没有全局 IPv6：IPv6 直链在外面打不开，只能看下面 IPv4 那条通不通（一般要端口映射）。",
                             color = WARN, fontSize = 11.sp
                         )
                     }
@@ -600,7 +616,7 @@ private fun App() {
             links.forEach { item ->
                 LinkCard(
                     item = item,
-                    rows = (addrMap[item.token] ?: emptyList()).filter { it.channel == Channel.V6 },
+                    rows = addrMap[item.token] ?: emptyList(),
                     probes = probes,
                     records = recMap[item.token] ?: emptyList(),
                     onClearRecords = {
@@ -717,7 +733,7 @@ private fun App() {
     qrTarget?.let { item ->
         val openRows = (addrMap[item.token] ?: emptyList()).filter { item.open(it.channel) }
         val url = (openRows.firstOrNull { probes[it.url]?.ok == true }
-            ?: openRows.firstOrNull { it.tag.contains("出口") }
+            ?: openRows.firstOrNull { it.tag.endsWith("出口") }
             ?: openRows.firstOrNull())?.url
         AlertDialog(
             onDismissRequest = { qrTarget = null },
@@ -959,10 +975,10 @@ private fun LinkCard(
                     if (item.code.isNotEmpty()) sb.append("提取码：").append(item.code).append('\n')
                     if (item.expireAt > 0) sb.append("有效期至：").append(timeText(item.expireAt)).append('\n')
                     val on = rows.filter { item.open(it.channel) }
-                    // 只发当前探测「可达」的地址；一条都没测通就退回出口那条
+                    // 只发当前探测「可达」的地址；一条都没测通就退回出口那条（再看 IPv4）
                     val good = on.filter { probes[it.url]?.ok == true }
                     val use = if (good.isNotEmpty()) good
-                    else on.filter { it.tag.contains("出口") }.ifEmpty { on.take(1) }
+                    else on.filter { it.tag.endsWith("出口") }.ifEmpty { on.take(1) }
                     if (use.isEmpty()) sb.append("（公网那几路都关着）\n")
                     else use.forEach { sb.append(it.tag).append("：").append(it.url).append('\n') }
                     onCopy(sb.toString().trim())

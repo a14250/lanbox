@@ -1,10 +1,13 @@
 package com.lanbox.win.ui
 
 import com.lanbox.win.net.Channel
+import com.lanbox.win.net.DlRecord
+import com.lanbox.win.net.deviceOf
 import com.lanbox.win.net.LinkItem
 import com.lanbox.win.net.LinkShareServer
 import com.lanbox.win.net.LinkStore
 import com.lanbox.win.net.PublicNet
+import com.lanbox.win.net.Reach
 import com.lanbox.win.net.sizeText
 import com.lanbox.win.net.timeText
 import com.lanbox.win.util.Qr
@@ -15,7 +18,14 @@ import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.GridLayout
 import java.awt.datatransfer.StringSelection
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.BorderFactory
 import javax.swing.Box
 import javax.swing.BoxLayout
@@ -48,6 +58,18 @@ class PublicLinkDialog(
     private val info = label("", 11.5f, MINT)
     private val listBox = JPanel()
     private val status = JPanel()
+
+    // ---- 可达性探测（每 5 秒一轮，从本机经每条地址真发一次 /ping） ----
+    private class ProbeUi(val ok: Boolean?, val note: String)
+    private val probes = ConcurrentHashMap<String, ProbeUi>()
+    private val probeInFlight = AtomicBoolean(false)
+    private val probePool = Executors.newFixedThreadPool(6) { r ->
+        Thread(r, "link-probe").apply { isDaemon = true }
+    }
+    private var lastProbeAt = 0L
+    @Volatile private var egressV6: String? = null
+    @Volatile private var egressTriedAt = 0L
+    private val tickTimer: Timer
 
     private val ttlChips = LinkedHashMap<Long, GlassButton>()
     private val ttlNames = listOf(
@@ -147,7 +169,7 @@ class PublicLinkDialog(
             isOpaque = false
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
         }
-        body.add(glassDialogHeader("公网直链", this, "单个文件或文件夹 · 令牌 + 提取码 + 有效期"))
+        body.add(glassDialogHeader("公网直链", this, "单个文件或文件夹 · 令牌 + 提取码 + 有效期 · 自动测可达性"))
         body.add(Box.createVerticalStrut(4))
         val statusWrap = JPanel().apply {
             isOpaque = false
@@ -197,11 +219,89 @@ class PublicLinkDialog(
         setLocationRelativeTo(SwingUtilities.getWindowAncestor(host))
 
         // 剩余时间每 2 秒走一格；只有状态真的变了才重建，避免点按钮时列表被刷掉
-        Timer(2000) {
+        tickTimer = Timer(2000) {
             rebuildStatus()
+            probeTick()
             val now = signature()
             if (now != sig) rebuildList()
-        }.start()
+        }
+        tickTimer.start()
+        // 面板关掉就收摊：停定时器、停探测线程池
+        addWindowListener(object : WindowAdapter() {
+            override fun windowClosed(e: WindowEvent?) {
+                runCatching { tickTimer.stop() }
+                runCatching { probePool.shutdownNow() }
+            }
+        })
+    }
+
+    /**
+     * 发起一轮可达性探测（约每 5 秒一次，不占界面线程）：
+     * 把当前所有直链的每条地址网址、外加每条直链的「局域网自测」行，并行 ping 一遍，结果存进 probes。
+     * 出口 IPv6 每分钟向回显服务问一次：能应答但不是出口那条 → 外面照样连不上，标红。
+     */
+    private fun probeTick() {
+        val server = serverRef() ?: return
+        if (!server.running) return
+        val now = System.currentTimeMillis()
+        if (now - lastProbeAt < 4000L) return
+        if (!probeInFlight.compareAndSet(false, true)) return
+        lastProbeAt = now
+        val urls = LinkedHashSet<String>()
+        val port = portProvider()
+        val lan = PublicNet.localIpv4()
+        server.list().forEach { item ->
+            server.linksOf(item).forEach { urls.add(it.url) }
+            urls.add("http://$lan:$port/s/${item.token}")
+        }
+        if (urls.isEmpty()) {
+            probeInFlight.set(false)
+            return
+        }
+        urls.forEach { u -> if (probes[u] == null) probes[u] = ProbeUi(null, "检测中…") }
+        Thread {
+            try {
+                if (now - egressTriedAt > 60_000L) {
+                    egressTriedAt = now
+                    PublicNet.publicIpv6()?.let { egressV6 = it }
+                }
+                val eg = egressV6
+                val results = ConcurrentHashMap<String, ProbeUi>()
+                val latch = CountDownLatch(urls.size)
+                urls.forEach { u ->
+                    probePool.execute {
+                        try {
+                            val r = Reach.ping(u)
+                            val host = Reach.hostOf(u)
+                            val isV6 = u.substringAfter("://").startsWith("[")
+                            results[u] = when {
+                                !r.ok -> ProbeUi(false, "不可达 · " + r.note)
+                                isV6 && eg != null && !host.equals(eg, true) -> ProbeUi(false, "不可达 · 不是出口地址")
+                                isV6 && eg != null -> ProbeUi(true, "可达 · ${r.ms} ms · 出口地址")
+                                isV6 -> ProbeUi(true, "可达 · ${r.ms} ms · 出口未确认")
+                                else -> ProbeUi(true, "可达 · ${r.ms} ms")
+                            }
+                        } catch (e: Exception) {
+                            results[u] = ProbeUi(false, "不可达 · 连不上")
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+                }
+                latch.await(6, TimeUnit.SECONDS)
+                probes.putAll(results)
+            } catch (e: Exception) {
+                // 面板关闭时线程池被关：忽略，下一轮（如果还在）重来
+            } finally {
+                probeInFlight.set(false)
+                SwingUtilities.invokeLater {
+                    if (isDisplayable) {
+                        val s = signature()
+                        if (s != sig) rebuildList()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; name = "link-probe-round" }.start()
     }
 
     // ---------------- 交互 ----------------
@@ -279,6 +379,8 @@ class PublicLinkDialog(
         if (item.code.isEmpty()) info.text = info.text + "；这条没设提取码，谁拿到链接谁能下"
         rebuildStatus()
         rebuildList()
+        lastProbeAt = 0L
+        probeTick()
     }
 
     private fun syncChips() {
@@ -331,8 +433,12 @@ class PublicLinkDialog(
 
     private fun signature(): String {
         val items = serverRef()?.list() ?: emptyList()
-        return items.joinToString("|") { "${it.token}:${it.stateText}:${it.code}:${it.enabled}:${it.expireAt}" } +
-            "#" + (serverRef()?.running == true)
+        val srv = serverRef()
+        val probeSig = probes.entries.sortedBy { it.key }
+            .joinToString(",") { "${it.key}=${it.value.ok}:${it.value.note}" }
+        return items.joinToString("|") {
+            "${it.token}:${it.stateText}:${it.code}:${it.enabled}:${it.expireAt}:${srv?.downloads(it)?.size ?: 0}"
+        } + "#" + (srv?.running == true) + "#" + probeSig
     }
 
     private fun rebuildList() {
@@ -421,12 +527,14 @@ class PublicLinkDialog(
         return GlassPanel(corner = 16, padding = 12).apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             alignmentX = LEFT_ALIGN
-            maximumSize = Dimension(Int.MAX_VALUE, 300)
+            maximumSize = Dimension(Int.MAX_VALUE, 460)
             add(head)
             add(Box.createVerticalStrut(4))
             add(meta)
             add(Box.createVerticalStrut(8))
             add(links)
+            add(Box.createVerticalStrut(8))
+            add(dlPanel(item))
             add(Box.createVerticalStrut(8))
             add(ops)
         }
@@ -458,11 +566,98 @@ class PublicLinkDialog(
                 it.toolTipText = if (on) url else "$url（这一路已关）"
             })
             add(copyBtn(url).also { it.isEnabled = on })
+            // 可达性：从本机经这条地址真发一次 /ping，200 标绿、不通标红
+            val pr = probes[url]
+            var pText = "● 检测中…"
+            var pColor = MUTED
+            if (!on) {
+                pText = "这一路已关"
+            } else if (pr != null && pr.ok == true) {
+                pText = "● " + pr.note
+                pColor = MINT
+            } else if (pr != null && pr.ok == false) {
+                pText = "● " + pr.note
+                pColor = WARN
+            }
+            add(label(pText, 10.5f, pColor).also {
+                it.toolTipText = "从本机经这条地址真发一次 /ping 请求：能应答标绿，不通标红；约每 5 秒复测"
+            })
         }
     }
 
+    /** 每条直链下面的下载记录：最近 3 条直接摆出来，多的点「全部」看 */
+    private fun dlPanel(item: LinkItem): JPanel {
+        val recs = serverRef()?.downloads(item) ?: emptyList()
+        val box = JPanel().apply {
+            isOpaque = false
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            alignmentX = LEFT_ALIGN
+        }
+        val head = JPanel(BorderLayout(6, 0)).apply {
+            isOpaque = false
+            alignmentX = LEFT_ALIGN
+            maximumSize = Dimension(Int.MAX_VALUE, 26)
+            add(
+                label("下载记录" + if (recs.isEmpty()) " · 还没人下载" else " · ${recs.size} 次",
+                    11f, if (recs.isEmpty()) TEXT_SUB else MINT, true),
+                BorderLayout.WEST
+            )
+            if (recs.isNotEmpty()) {
+                val right = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply {
+                    isOpaque = false
+                    add(GlassButton("全部", small = true).apply { addActionListener { showAllDl(item) } })
+                    add(GlassButton("清空", small = true).apply {
+                        addActionListener {
+                            serverRef()?.clearDownloads(item)
+                            rebuildList(); rebuildStatus()
+                        }
+                    })
+                }
+                add(right, BorderLayout.EAST)
+            }
+        }
+        box.add(head)
+        if (recs.isNotEmpty()) {
+            recs.take(3).forEach { r -> box.add(label(oneLine(r), 10.5f, TEXT_SUB)) }
+            if (recs.size > 3) box.add(label("还有 ${recs.size - 3} 条更早的，点「全部」看", 10.5f, MUTED))
+        }
+        return box
+    }
+
+    private fun oneLine(r: DlRecord): String =
+        timeText(r.at) + "　" + deviceOf(r.ua) + (if (r.kind == "打包") " · 打包" else "") +
+            "　" + r.ip + "　" + sizeText(r.bytes) + (if (r.partial) "　分片" else "")
+
+    private fun showAllDl(item: LinkItem) {
+        val recs = serverRef()?.downloads(item) ?: return
+        val text = if (recs.isEmpty()) "还没人下载过这条直链。" else recs.joinToString("\n") { r ->
+            timeText(r.at) + "  " + deviceOf(r.ua) + "  " + r.ip + "  " + sizeText(r.bytes) +
+                (if (r.partial) "  分片" else "") + (if (r.kind == "打包") "  打包" else "") +
+                "\n    UA: " + r.ua.ifBlank { "（没有 UA）" } + "\n    文件: " + r.name
+        }
+        val area = javax.swing.JTextArea(text)
+        area.isEditable = false
+        area.lineWrap = true
+        area.wrapStyleWord = true
+        area.background = INK
+        area.foreground = TEXT_MAIN
+        area.font = java.awt.Font("Microsoft YaHei UI", java.awt.Font.PLAIN, 12)
+        area.border = BorderFactory.createEmptyBorder(10, 10, 10, 10)
+        val sp = JScrollPane(area).apply {
+            border = BorderFactory.createEmptyBorder()
+            viewport.background = INK
+            preferredSize = Dimension(560, 300)
+        }
+        val wrap = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            add(sp, BorderLayout.CENTER)
+        }
+        Dialogs.panel(host, "下载记录 · ${item.name}", wrap, "关闭", 600)
+    }
+
+    /** 行内显示的网址做截断（完整网址在悬停提示和「复制」里）；留出位置给后面的可达状态 */
     private fun shortUrl(url: String): String =
-        if (url.length <= 110) url else url.substring(0, 92) + "…" + url.substring(url.length - 14)
+        if (url.length <= 58) url else url.substring(0, 36) + "…" + url.substring(url.length - 16)
 
     private fun changeTtl(item: LinkItem) {
         val names = ttlNames.map { it.second }
@@ -493,7 +688,10 @@ class PublicLinkDialog(
 
     private fun copyShareText(item: LinkItem) {
         val server = serverRef() ?: return
-        val pairs = server.linksOf(item).filter { item.open(it.channel) }
+        val on = server.linksOf(item).filter { item.open(it.channel) }
+        // 只发当前探测「可达」的地址；一条都没测通就照旧把开着的都发出去
+        val good = on.filter { probes[it.url]?.ok == true }
+        val pairs = if (good.isNotEmpty()) good else on
         val sb = StringBuilder()
         sb.append("文件盒子分享：").append(item.name).append('\n')
         if (item.code.isNotEmpty()) sb.append("提取码：").append(item.code).append('\n')
@@ -525,7 +723,8 @@ class PublicLinkDialog(
 
     private fun showQr(item: LinkItem) {
         val server = serverRef() ?: return
-        val url = server.linksOf(item).firstOrNull { item.open(it.channel) }?.url ?: return
+        val rows = server.linksOf(item).filter { item.open(it.channel) }
+        val url = (rows.firstOrNull { probes[it.url]?.ok == true } ?: rows.firstOrNull())?.url ?: return
         val img = runCatching { Qr.image(url, 240) }.getOrNull()
         val panel = JPanel(GridLayout(1, 1)).apply {
             isOpaque = false
