@@ -1,0 +1,860 @@
+package com.lanbox.win.net
+
+import com.lanbox.win.fsserver.FtpServer
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * 公网直链（单文件 / 单文件夹）。
+ *
+ * 与「我的共享」是两套东西：
+ * · 共享 = 整个目录 + 账号密码，走 FTP / 网页；
+ * · 直链 = 只把用户挑中的那一个文件或文件夹，用一条带令牌的网址放出去，
+ *   别人不需要账号，输对提取码就能下，到期或手动关闭立即失效。
+ *
+ * 公网怎么通：IPv6 只要有全局地址就是端到端直连；IPv4 靠路由器 DMZ / 端口映射，
+ * 本程序不去改路由器配置，只在界面上把该给的信息（端口、内网 IP、出口 IP）说清楚。
+ */
+class LinkItem(
+    val token: String,
+    val target: File,
+    val name: String,
+    val isDir: Boolean,
+    /** 4 位提取码；空串表示这条不需要提取码 */
+    @Volatile var code: String,
+    /** 到期时间戳；0 表示永久 */
+    @Volatile var expireAt: Long,
+    /** 关闭后链接立刻失效，重新开启即可恢复（不删任务） */
+    @Volatile var enabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    val expired: Boolean get() = expireAt > 0 && System.currentTimeMillis() >= expireAt
+    val alive: Boolean get() = enabled && !expired
+
+    val stateText: String
+        get() = when {
+            !enabled -> "已关闭"
+            expired -> "已过期"
+            expireAt == 0L -> "永久有效"
+            else -> "剩余 " + leftText(expireAt - System.currentTimeMillis())
+        }
+}
+
+class LinkShareServer(port: Int) {
+
+    @Volatile
+    var port: Int = port
+
+    private val items = CopyOnWriteArrayList<LinkItem>()
+    private val sockets = CopyOnWriteArrayList<ServerSocket>()
+    private val fails = ConcurrentHashMap<String, Fail>()
+    private val rnd = SecureRandom()
+
+    @Volatile
+    var running: Boolean = false
+        private set
+
+    @Volatile
+    var boundV4: Boolean = false
+        private set
+
+    @Volatile
+    var boundV6: Boolean = false
+        private set
+
+    @Volatile
+    var lastError: String? = null
+        private set
+
+    private class Fail(var count: Int, var since: Long)
+
+    fun list(): List<LinkItem> = items.toList()
+
+    /** 从上次退出时的存档恢复一条任务（令牌、提取码、有效期都照旧） */
+    fun restore(item: LinkItem) {
+        if (items.none { it.token == item.token }) items.add(item)
+    }
+
+    fun aliveCount(): Int = items.count { it.alive }
+
+    fun newCode(): String = (1000 + rnd.nextInt(9000)).toString()
+
+    private fun newToken(): String {
+        val alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val sb = StringBuilder()
+        repeat(20) { sb.append(alphabet[rnd.nextInt(alphabet.length)]) }
+        return sb.toString()
+    }
+
+    /** ttlMs <= 0 表示永久 */
+    fun create(target: File, code: String, ttlMs: Long): LinkItem {
+        val abs = runCatching { target.canonicalFile }.getOrDefault(target.absoluteFile)
+        val item = LinkItem(
+            token = newToken(),
+            target = abs,
+            name = abs.name.ifBlank { abs.path },
+            isDir = abs.isDirectory,
+            code = code.trim(),
+            expireAt = if (ttlMs <= 0L) 0L else System.currentTimeMillis() + ttlMs
+        )
+        items.add(item)
+        return item
+    }
+
+    fun remove(item: LinkItem) {
+        items.remove(item)
+    }
+
+    /** 停止监听但保留任务列表（重新 start 后原链接继续可用） */
+    fun stop() {
+        running = false
+        sockets.forEach { runCatching { it.close() } }
+        sockets.clear()
+        boundV4 = false
+        boundV6 = false
+    }
+
+    fun start(): Boolean {
+        if (running) return true
+        lastError = null
+        boundV4 = false
+        boundV6 = false
+
+        // 先绑 IPv6 通配：JDK 默认双栈，一个 socket 就能同时收 v4 和 v6。
+        // 反过来先绑 0.0.0.0 会把端口占掉，IPv6 就再也绑不上了（实测就是这样失败的）。
+        val wild = runCatching {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getByName("::"), port), 128)
+            }
+        }
+        if (wild.isSuccess) {
+            sockets.add(wild.getOrThrow())
+            boundV6 = true
+            val v4 = runCatching {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port), 128)
+                }
+            }
+            if (v4.isSuccess) {
+                sockets.add(v4.getOrThrow())
+            }
+            // v4 绑失败说明上面那个 v6 socket 是双栈的，IPv4 流量也走它
+            boundV4 = true
+        } else {
+            lastError = wild.exceptionOrNull()?.message
+            val v4 = runCatching {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port), 128)
+                }
+            }
+            if (v4.isSuccess) {
+                sockets.add(v4.getOrThrow())
+                boundV4 = true
+                // 系统没给通配 v6（常见于关掉 IPv6 的机器），再退到逐个本机全局地址
+                PublicNet.globalIpv6().forEach { v6 ->
+                    val one = runCatching {
+                        ServerSocket().apply {
+                            reuseAddress = true
+                            bind(InetSocketAddress(InetAddress.getByName(v6.address), port), 128)
+                        }
+                    }
+                    if (one.isSuccess) {
+                        sockets.add(one.getOrThrow())
+                        boundV6 = true
+                    }
+                }
+            }
+        }
+
+        if (sockets.isEmpty()) return false
+        running = true
+        sockets.forEach { ss ->
+            Thread({
+                while (running) {
+                    val s = try {
+                        ss.accept()
+                    } catch (e: Exception) {
+                        break
+                    }
+                    Thread { handle(s) }.apply { isDaemon = true }.start()
+                }
+            }, "link-accept").apply { isDaemon = true }.start()
+        }
+        return true
+    }
+
+    /** 某条任务在该端是否可能被访问到；界面据此决定要不要显示这条链接 */
+    fun linksOf(item: LinkItem, includeLocals: Boolean = false): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        if (includeLocals) {
+            val lan = PublicNet.localIpv4()
+            out.add("局域网 IPv4" to "http://$lan:$port/s/${item.token}")
+        }
+        PublicNet.globalIpv6().take(2).forEachIndexed { i, v6 ->
+            val label = if (i == 0) "公网 IPv6" else "公网 IPv6（备用）"
+            out.add(label to "http://[${v6.address}]:$port/s/${item.token}")
+        }
+        val pip = PublicNet.publicIpv4()
+        if (pip != null) out.add("公网 IPv4" to "http://$pip:$port/s/${item.token}")
+        return out
+    }
+
+    // ---------------- HTTP ----------------
+
+    private inner class Req(
+        val method: String,
+        val path: String,
+        val rawQuery: String,
+        val headers: Map<String, String>,
+        val input: InputStream,
+        val out: OutputStream,
+        val ip: String
+    ) {
+        val query: Map<String, String> = parseQuery(rawQuery)
+
+        fun q(k: String): String = query[k] ?: ""
+
+        fun header(k: String): String = headers[k.lowercase(Locale.US)] ?: ""
+
+        fun form(key: String): String {
+            val ct = header("content-type").lowercase(Locale.US)
+            if (!ct.contains("application/x-www-form-urlencoded")) return ""
+            val len = header("content-length").toIntOrNull() ?: return ""
+            if (len <= 0 || len > 65536) return ""
+            val bytes = ByteArray(len)
+            var off = 0
+            while (off < len) {
+                val n = input.read(bytes, off, len - off)
+                if (n <= 0) break
+                off += n
+            }
+            return parseQuery(String(bytes, 0, off, Charsets.UTF_8))[key] ?: ""
+        }
+
+        fun head(code: Int, type: String, length: Long, extra: Map<String, String> = emptyMap()) {
+            val sb = StringBuilder()
+            sb.append("HTTP/1.1 $code ${reason(code)}\r\n")
+            sb.append("Content-Type: $type\r\n")
+            sb.append("Content-Length: $length\r\n")
+            sb.append("Cache-Control: no-store\r\n")
+            sb.append("Referrer-Policy: no-referrer\r\n")
+            sb.append("Connection: close\r\n")
+            extra.forEach { (k, v) -> sb.append("$k: $v\r\n") }
+            sb.append("\r\n")
+            out.write(sb.toString().toByteArray(Charsets.UTF_8))
+            out.flush()
+        }
+
+        fun send(code: Int, type: String, body: ByteArray, extra: Map<String, String> = emptyMap()) {
+            head(code, type, body.size.toLong(), extra)
+            if (method != "HEAD" && body.isNotEmpty()) out.write(body)
+            out.flush()
+        }
+
+        fun html(code: Int, text: String, extra: Map<String, String> = emptyMap()) =
+            send(code, "text/html; charset=utf-8", text.toByteArray(Charsets.UTF_8), extra)
+    }
+
+    private fun reason(code: Int): String = when (code) {
+        200 -> "OK"
+        206 -> "Partial Content"
+        303 -> "See Other"
+        400 -> "Bad Request"
+        401 -> "Unauthorized"
+        403 -> "Forbidden"
+        404 -> "Not Found"
+        410 -> "Gone"
+        416 -> "Range Not Satisfiable"
+        429 -> "Too Many Requests"
+        503 -> "Service Unavailable"
+        else -> "OK"
+    }
+
+    private fun handle(socket: Socket) {
+        val ip = runCatching { socket.inetAddress?.hostAddress }.getOrNull() ?: "?"
+        try {
+            socket.soTimeout = 30_000
+            val input = BufferedInputStream(socket.getInputStream(), 32 * 1024)
+            val out = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
+
+            val requestLine = readLine(input) ?: return
+            val parts = requestLine.split(' ')
+            if (parts.size < 2) return
+            val method = parts[0].uppercase(Locale.US)
+            val target = parts[1]
+            val headers = LinkedHashMap<String, String>()
+            while (true) {
+                val line = readLine(input) ?: break
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) headers[line.substring(0, idx).trim().lowercase(Locale.US)] =
+                    line.substring(idx + 1).trim()
+            }
+
+            val path = target.substringBefore('?')
+            val query = target.substringAfter('?', "")
+            val req = Req(method, path, query, headers, input, out, ip)
+
+            if (path == "/ping") {
+                req.send(200, "application/json; charset=utf-8", "{\"ok\":true,\"app\":\"LanBox-Link\"}".toByteArray())
+                return
+            }
+            if (!path.startsWith("/s/")) {
+                req.html(404, page("链接不完整", "<p class=\"mut\">请使用完整的分享链接，或用二维码扫码打开。</p>"))
+                return
+            }
+
+            val rest = path.removePrefix("/s/")
+            val token = rest.substringBefore('/')
+            val verb = rest.substringAfter('/', "")
+            val item = items.firstOrNull { it.token == token }
+            if (item == null) {
+                req.html(404, page("链接无效", "<p class=\"mut\">这条直链不存在，可能已被删除。</p>"))
+                return
+            }
+            when {
+                !item.enabled -> {
+                    req.html(403, page("链接已被关闭", "<p class=\"mut\">分享者关闭了这条直链。</p>"))
+                    return
+                }
+
+                item.expired -> {
+                    req.html(410, page("链接已过期", "<p class=\"mut\">有效期到了，请联系分享者重新生成。</p>"))
+                    return
+                }
+            }
+
+            // 提取码：GET 显示输入页，POST 校验后种 cookie
+            if (item.code.isNotEmpty() && !cookieOk(req, item)) {
+                if (method == "POST") {
+                    val fail = fails[ip]
+                    val now = System.currentTimeMillis()
+                    if (fail != null && now - fail.since < 10 * 60_000L && fail.count >= 8) {
+                        req.html(429, page("尝试太频繁", "<p class=\"mut\">10 分钟后再试，或联系分享者。</p>"))
+                        return
+                    }
+                    if (req.form("code").trim() == item.code) {
+                        fails.remove(ip)
+                        req.html(
+                            303, "", mapOf(
+                                "Location" to "/s/${item.token}",
+                                "Set-Cookie" to "${cookieName(item)}=${sig(item)}; Path=/s/${item.token}; HttpOnly; SameSite=Lax; Max-Age=86400"
+                            )
+                        )
+                    } else {
+                        val f = fails.getOrPut(ip) { Fail(0, now) }
+                        if (now - f.since > 10 * 60_000L) {
+                            f.count = 0
+                            f.since = now
+                        }
+                        f.count++
+                        req.html(
+                            403,
+                            page(
+                                "提取码不对",
+                                "<p class=\"mut\">再试一次，错误次数过多会临时锁定。</p>" + codeForm(item)
+                            )
+                        )
+                    }
+                    return
+                }
+                req.html(200, page("需要提取码", "<p class=\"mut\">「${esc(item.name)}」需要提取码才能下载。</p>" + codeForm(item)))
+                return
+            }
+
+            when (verb) {
+                "" -> entry(req, item)
+                "dl" -> if (item.isDir) req.html(404, page("不是文件", "")) else sendFile(req, item.target, item.name)
+                "f" -> {
+                    val f = resolveChild(item, req.q("p"))
+                    if (f == null || !f.isFile || !inside(item.target, f)) {
+                        req.html(404, page("文件不存在", "<p class=\"mut\">它可能被移走或删除了。</p>"))
+                    } else {
+                        sendFile(req, f, f.name)
+                    }
+                }
+
+                "z" -> {
+                    if (!item.isDir) req.html(404, page("不是文件夹", ""))
+                    else {
+                        val base = if (req.q("p").isBlank()) item.target else resolveChild(item, req.q("p"))
+                        if (base == null || !base.isDirectory || !inside(item.target, base)) {
+                            req.html(404, page("目录不存在", ""))
+                        } else {
+                            sendZip(req, base, item)
+                        }
+                    }
+                }
+
+                else -> req.html(404, page("找不到页面", "<p class=\"mut\">链接不正确。</p>"))
+            }
+        } catch (e: Exception) {
+            runCatching {
+                socket.getOutputStream().write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".toByteArray())
+            }
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    // ---------------- 各页面 ----------------
+
+    private fun entry(req: Req, item: LinkItem) {
+        if (!item.target.exists()) {
+            req.html(404, page("文件不见了", "<p class=\"mut\">分享的内容已被移动或删除。</p>"))
+            return
+        }
+        if (!item.isDir) {
+            sendFile(req, item.target, item.name)
+            return
+        }
+        val rel = req.q("p").trim('/')
+        val dir = if (rel.isEmpty()) item.target else resolveChild(item, rel)
+        if (dir == null || !dir.isDirectory || !inside(item.target, dir)) {
+            req.html(404, page("目录不存在", ""))
+            return
+        }
+        req.html(200, folderPage(item, dir, rel))
+    }
+
+    private fun folderPage(item: LinkItem, dir: File, rel: String): String {
+        val files = dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase(Locale.US) }))
+            ?: emptyList()
+        val sb = StringBuilder()
+        sb.append("<div class=\"hd\"><div class=\"ttl\">").append(esc(item.name)).append("</div>")
+        sb.append("<div class=\"mut\">").append(if (rel.isEmpty()) "共享文件夹" else "/" + esc(rel))
+            .append(" · ").append(files.size).append(" 项</div></div>")
+        sb.append("<div class=\"bar\">")
+        sb.append("<a class=\"btn primary\" href=\"/s/").append(item.token)
+            .append("/z?p=").append(enc(rel)).append("\">打包下载 zip</a>")
+        if (rel.isNotEmpty()) {
+            val up = rel.substringBeforeLast('/', "")
+            sb.append("<a class=\"btn\" href=\"/s/").append(item.token).append("?p=").append(enc(up)).append("\">返回上一级</a>")
+        }
+        sb.append("</div><ul class=\"list\">")
+        files.forEach { f ->
+            val childRel = if (rel.isEmpty()) f.name else "$rel/${f.name}"
+            if (f.isDirectory) {
+                sb.append("<li><a href=\"/s/").append(item.token).append("?p=").append(enc(childRel)).append("\">")
+                    .append("<span class=\"ic\">📁</span><span class=\"nm\">").append(esc(f.name)).append("</span></a>")
+                    .append("<a class=\"btn sm\" href=\"/s/").append(item.token).append("/z?p=").append(enc(childRel))
+                    .append("\">zip</a></li>")
+            } else {
+                sb.append("<li><a href=\"/s/").append(item.token).append("/f?p=").append(enc(childRel)).append("\">")
+                    .append("<span class=\"ic\">").append(iconOf(f.name)).append("</span>")
+                    .append("<span class=\"nm\">").append(esc(f.name)).append("</span></a>")
+                    .append("<span class=\"sz\">").append(sizeText(f.length())).append("</span></li>")
+            }
+        }
+        if (files.isEmpty()) sb.append("<li class=\"mut\">这里是空的</li>")
+        sb.append("</ul>")
+        return page(item.name, sb.toString(), item)
+    }
+
+    private fun codeForm(item: LinkItem): String = """
+<form class="cf" method="post" action="/s/${item.token}">
+<input class="code" name="code" inputmode="numeric" maxlength="8" placeholder="4 位提取码" autofocus>
+<button class="btn primary" type="submit">打开</button>
+</form>""".trimIndent()
+
+    // ---------------- 文件 / 打包 ----------------
+
+    private fun sendFile(req: Req, file: File, name: String) {
+        val total = file.length()
+        var start = 0L
+        var end = total - 1
+        var partial = false
+        val range = req.header("range")
+        if (range.startsWith("bytes=")) {
+            val spec = range.substring(6).substringBefore(',')
+            val a = spec.substringBefore('-').trim()
+            val b = spec.substringAfter('-', "").trim()
+            if (a.isNotEmpty()) start = a.toLongOrNull() ?: 0L
+            if (b.isNotEmpty()) end = b.toLongOrNull() ?: (total - 1)
+            if (a.isEmpty() && b.isNotEmpty()) {
+                start = (total - (b.toLongOrNull() ?: 0L)).coerceAtLeast(0)
+                end = total - 1
+            }
+            if (start > end || start >= total) {
+                req.send(416, "text/plain", ByteArray(0), mapOf("Content-Range" to "bytes */$total"))
+                return
+            }
+            partial = true
+        }
+        val length = if (total == 0L) 0L else end - start + 1
+        val extra = mutableMapOf(
+            "Content-Disposition" to "attachment; filename=\"${asciiName(name)}\"; filename*=UTF-8''${enc(name)}",
+            "Accept-Ranges" to "bytes"
+        )
+        if (partial) extra["Content-Range"] = "bytes $start-$end/$total"
+        req.head(if (partial) 206 else 200, "application/octet-stream", length, extra)
+        if (req.method == "HEAD") return
+        FileInputStream(file).use { fin ->
+            fin.channel.position(start)
+            val buf = ByteArray(64 * 1024)
+            var sent = 0L
+            while (sent < length) {
+                val want = minOf(buf.size.toLong(), length - sent).toInt()
+                val n = fin.read(buf, 0, want)
+                if (n <= 0) break
+                req.out.write(buf, 0, n)
+                sent += n
+            }
+            req.out.flush()
+        }
+    }
+
+    private fun sendZip(req: Req, dir: File, item: LinkItem) {
+        val zipName = (if (dir == item.target) item.name else dir.name) + ".zip"
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 200 OK\r\n")
+        sb.append("Content-Type: application/zip\r\n")
+        sb.append("Content-Disposition: attachment; filename=\"${asciiName(zipName)}\"; filename*=UTF-8''${enc(zipName)}\r\n")
+        sb.append("Cache-Control: no-store\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")
+        req.out.write(sb.toString().toByteArray(Charsets.UTF_8))
+        if (req.method == "HEAD") {
+            req.out.write("0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            req.out.flush()
+            return
+        }
+        val chunked = ChunkedOutput(req.out)
+        val buffered = BufferedOutputStream(chunked, 128 * 1024)
+        val zos = ZipOutputStream(buffered, Charsets.UTF_8)
+        val base = dir
+        val prefix = if (dir == item.target) item.name else dir.name
+        try {
+            base.walkTopDown().forEach { f ->
+                if (!f.isFile) return@forEach
+                val rel = f.relativeTo(base).path.replace(File.separatorChar, '/')
+                zos.putNextEntry(ZipEntry("$prefix/$rel"))
+                FileInputStream(f).use { it.copyTo(zos, 64 * 1024) }
+                zos.closeEntry()
+            }
+        } catch (e: Exception) {
+            // 打包中途出错（文件被占用/删除）：到此为止，浏览器那头会得到一个不完整的 zip
+        } finally {
+            runCatching { zos.finish(); zos.flush() }
+            runCatching { buffered.flush() }
+            runCatching { chunked.finish() }
+        }
+    }
+
+    // ---------------- 工具 ----------------
+
+    private fun cookieName(item: LinkItem) = "lbx_${item.token}"
+
+    private fun sig(item: LinkItem): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val raw = md.digest("lanbox|${item.token}|${item.code}".toByteArray(Charsets.UTF_8))
+        return raw.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun cookieOk(req: Req, item: LinkItem): Boolean {
+        val raw = req.header("cookie")
+        if (raw.isEmpty()) return false
+        val want = "${cookieName(item)}=${sig(item)}"
+        return raw.split(';').map { it.trim() }.any { it == want }
+    }
+
+    private fun resolveChild(item: LinkItem, rel: String): File? {
+        val clean = rel.trim().trim('/')
+        if (clean.split('/').any { it == ".." }) return null
+        return if (clean.isEmpty()) item.target else runCatching { File(item.target, clean).canonicalFile }.getOrNull()
+    }
+
+    private fun inside(root: File, f: File): Boolean {
+        val r = runCatching { root.canonicalFile }.getOrDefault(root)
+        val c = runCatching { f.canonicalFile }.getOrDefault(f)
+        return c == r || c.path.startsWith(r.path + File.separator)
+    }
+
+    private fun parseQuery(raw: String): Map<String, String> {
+        if (raw.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        raw.split('&').forEach { pair ->
+            if (pair.isEmpty()) return@forEach
+            val k = pair.substringBefore('=')
+            val v = pair.substringAfter('=', "")
+            map[runCatching { URLDecoder.decode(k, "UTF-8") }.getOrDefault(k)] =
+                runCatching { URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
+        }
+        return map
+    }
+
+    private fun readLine(input: InputStream): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val c = input.read()
+            if (c < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (c == '\n'.code) return sb.toString().trimEnd('\r')
+            sb.append(c.toChar())
+            if (sb.length > 8192) return sb.toString()
+        }
+    }
+
+    private fun asciiName(name: String): String =
+        name.map { if (it.code in 32..126 && it != '"') it else '_' }.joinToString("")
+
+    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+    private fun esc(s: String): String = s
+        .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+    private fun iconOf(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.US)) {
+        "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic" -> "🖼"
+        "mp4", "mkv", "mov", "avi", "webm" -> "🎬"
+        "mp3", "flac", "wav", "m4a", "aac" -> "🎵"
+        "pdf" -> "📕"
+        "zip", "rar", "7z", "tar", "gz" -> "🗜"
+        "apk" -> "📦"
+        "txt", "md", "log" -> "📝"
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx" -> "📄"
+        else -> "📄"
+    }
+
+    private fun page(title: String, body: String, item: LinkItem? = null): String {
+        val meta = if (item == null) "" else
+            "<div class=\"meta\">${if (item.isDir) "文件夹" else "文件"} · ${esc(item.name)} · ${item.stateText}</div>"
+        return """
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>${esc(title)} · 文件盒子直链</title>
+<style>
+:root{--bg:#0b1020;--card:rgba(255,255,255,.06);--line:rgba(255,255,255,.13);--txt:#eaf2ff;--mut:#9fb0cc;--cy:#6fe3ff;--pu:#a48bff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;padding:20px 16px 48px;background:radial-gradient(120% 80% at 0% 0%,#1a2540 0%,#0d1220 55%,#0a0e18 100%);color:var(--txt);font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh}
+.wrap{max-width:720px;margin:0 auto}
+.hd{margin-bottom:16px}
+.ttl{font-size:20px;font-weight:700;word-break:break-all}
+.mut{color:var(--mut);font-size:13px}
+.meta{color:var(--mut);font-size:12px;margin-top:6px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 14px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:10px 16px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--txt);font-size:14px;text-decoration:none;transition:transform .12s ease,background .15s ease}
+.btn:active{transform:scale(.97)}
+.btn.primary{background:linear-gradient(120deg,var(--cy),var(--pu));color:#0b1020;border:none;font-weight:700}
+.btn.sm{padding:6px 10px;font-size:12.5px;border-radius:10px}
+.list{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--card)}
+.list li{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid rgba(255,255,255,.07)}
+.list li:last-child{border-bottom:none}
+.list a{display:flex;align-items:center;gap:10px;flex:1;min-width:0;color:var(--txt);text-decoration:none}
+.ic{font-size:18px}
+.nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sz{font-size:12px;color:var(--mut);flex:none}
+.cf{display:flex;gap:8px;margin-top:14px;max-width:320px}
+.cf .code{flex:1;padding:11px 14px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--txt);font-size:16px;letter-spacing:4px;text-align:center;outline:none}
+.foot{margin-top:26px;font-size:12px;color:var(--mut);text-align:center}
+</style></head>
+<body><div class="wrap">
+<div class="hd"><div class="ttl">${esc(title)}</div>$meta</div>
+$body
+<div class="foot">文件盒子 · 公网直链 · 点对点传输，不经过任何第三方服务器</div>
+</div></body></html>
+""".trimIndent()
+    }
+
+    /** 分块传输：zip 边压边发，不落临时文件 */
+    private class ChunkedOutput(private val raw: OutputStream) : OutputStream() {
+        private var closed = false
+
+        override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (closed || len <= 0) return
+            raw.write(Integer.toHexString(len).toByteArray(Charsets.US_ASCII))
+            raw.write(CRLF)
+            raw.write(b, off, len)
+            raw.write(CRLF)
+        }
+
+        override fun flush() {
+            raw.flush()
+        }
+
+        override fun close() {
+            closed = true
+        }
+
+        fun finish() {
+            if (closed) return
+            closed = true
+            raw.write("0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            raw.flush()
+        }
+
+        companion object {
+            private val CRLF = "\r\n".toByteArray(Charsets.US_ASCII)
+        }
+    }
+}
+
+// ---------------- 任务存档 ----------------
+
+/**
+ * 直链任务存档：%APPDATA%\LanBox\links.dat，一行一条。
+ * 字段用 URL-Base64 包一层，路径里的竖线/中文都不会把格式搅坏。
+ * 重启程序后按原令牌恢复，别人手里的链接不会因为关一次软件就失效。
+ */
+object LinkStore {
+
+    private val file: java.nio.file.Path = run {
+        val appData = System.getenv("APPDATA")
+        val dir = if (appData != null) java.nio.file.Paths.get(appData, "LanBox")
+        else java.nio.file.Paths.get(System.getProperty("user.home"), ".lanbox")
+        runCatching { java.nio.file.Files.createDirectories(dir) }
+        dir.resolve("links.dat")
+    }
+
+    fun load(): List<LinkItem> {
+        if (!java.nio.file.Files.exists(file)) return emptyList()
+        return runCatching {
+            java.nio.file.Files.readAllLines(file, Charsets.UTF_8).mapNotNull { line ->
+                val p = line.split("|")
+                if (p.size < 8 || p[0].isBlank()) return@mapNotNull null
+                LinkItem(
+                    token = p[0],
+                    target = File(decode(p[1])),
+                    name = decode(p[2]),
+                    isDir = p[3] == "1",
+                    code = p[4],
+                    expireAt = p[5].toLongOrNull() ?: 0L,
+                    enabled = p[6] == "1",
+                    createdAt = p[7].toLongOrNull() ?: System.currentTimeMillis()
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun save(items: List<LinkItem>) {
+        runCatching {
+            val text = items.joinToString("\n") { item ->
+                listOf(
+                    item.token, encode(item.target.absolutePath), encode(item.name),
+                    if (item.isDir) "1" else "0", item.code, item.expireAt.toString(),
+                    if (item.enabled) "1" else "0", item.createdAt.toString()
+                ).joinToString("|")
+            }
+            java.nio.file.Files.write(file, text.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    private fun encode(s: String): String =
+        java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray(Charsets.UTF_8))
+
+    private fun decode(s: String): String =
+        runCatching { String(java.util.Base64.getUrlDecoder().decode(s), Charsets.UTF_8) }.getOrDefault(s)
+}
+
+// ---------------- 地址探测 ----------------
+
+object PublicNet {
+
+    class V6(val address: String, val ifName: String, val temporary: Boolean)
+
+    private fun isUla(addr: InetAddress): Boolean {
+        val b = addr.address
+        return b.size == 16 && (b[0].toInt() and 0xfe) == 0xfc
+    }
+
+    private fun virtualNic(name: String): Boolean {
+        val n = name.lowercase(Locale.US)
+        return listOf("vmware", "virtualbox", "vethernet", "hyper-v", "wsl", "docker", "loopback", "bluetooth")
+            .any { n.contains(it) }
+    }
+
+    /** 本机可用的全局 IPv6：排除回环、链路本地、ULA、虚拟网卡；稳定地址排前面 */
+    fun globalIpv6(): List<V6> {
+        val out = ArrayList<V6>()
+        runCatching {
+            NetworkInterface.getNetworkInterfaces().asSequence()
+                .filter { runCatching { it.isUp && !it.isLoopback && !it.isVirtual }.getOrDefault(false) }
+                .forEach { nic ->
+                    if (virtualNic(nic.name)) return@forEach
+                    nic.inetAddresses.asSequence()
+                        .filterIsInstance<java.net.Inet6Address>()
+                        .filter { a ->
+                            !a.isLoopbackAddress && !a.isLinkLocalAddress && !a.isSiteLocalAddress &&
+                                !a.isMulticastAddress && !a.isAnyLocalAddress && !isUla(a)
+                        }
+                        .forEach { a ->
+                            val host = a.hostAddress.substringBefore('%')
+                            if (out.none { it.address == host }) {
+                                out.add(V6(host, nic.name, isTemporary(a)))
+                            }
+                        }
+                }
+        }
+        return out.sortedBy { it.temporary }
+    }
+
+    /** Windows 隐私扩展的临时地址：接口标识里带随机位，重启/续租会变，做直链不如稳定地址好 */
+    private fun isTemporary(a: java.net.Inet6Address): Boolean = runCatching {
+        val b = a.address
+        // 全局地址最后 64 位若明显是随机的（RFC 4941），这里只做温和判断：低 64 位里第 1 字节的 u/l 位
+        (b[8].toInt() and 0x02) != 0
+    }.getOrDefault(false)
+
+    fun localIpv4(): String = FtpServer.localAddress()
+
+    private var cachedPublic4: String? = null
+    private var cachedAt = 0L
+
+    /** 出口 IPv4；查不到返回 null（界面会直说，不猜） */
+    fun publicIpv4(force: Boolean = false): String? {
+        val now = System.currentTimeMillis()
+        if (!force && cachedPublic4 != null && now - cachedAt < 10 * 60_000L) return cachedPublic4
+        val ip = runCatching { FtpServer.publicAddress() }.getOrNull()
+        if (ip != null) {
+            cachedPublic4 = ip
+            cachedAt = now
+        }
+        return ip
+    }
+}
+
+// ---------------- 小工具 ----------------
+
+internal fun leftText(ms: Long): String {
+    if (ms <= 0) return "0 分钟"
+    val min = ms / 60_000
+    return when {
+        min < 60 -> "$min 分钟"
+        min < 60 * 24 -> "${min / 60} 小时 ${min % 60} 分"
+        else -> "${min / 1440} 天 ${(min % 1440) / 60} 小时"
+    }
+}
+
+internal fun sizeText(n: Long): String = when {
+    n < 1024 -> "$n B"
+    n < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", n / 1024.0)
+    n < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", n / 1024.0 / 1024.0)
+    else -> String.format(Locale.US, "%.2f GB", n / 1024.0 / 1024.0 / 1024.0)
+}
+
+internal fun timeText(ts: Long): String =
+    if (ts <= 0) "永久" else SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(ts))

@@ -36,7 +36,9 @@ data class ShareConfig(
     /** 开机自动启动本程序，并同时把共享服务拉起来 */
     val autoStart: Boolean = false,
     /** 允许公网地址访问（DMZ / 端口映射时需要打开） */
-    val allowPublic: Boolean = false
+    val allowPublic: Boolean = false,
+    /** 公网直链的监听端口：单文件 / 单文件夹分享用，与共享端口分开 */
+    val linkPort: Int = 9334
 )
 
 /**
@@ -106,7 +108,8 @@ object ShareStore {
         return listOf(
             cfg.port.toString(), cfg.tls.toString(), enc(cfg.root), users,
             cfg.autoStart.toString(), cfg.allowPublic.toString(),
-            cfg.webPort.toString(), cfg.speedKBps.toString(), perms
+            cfg.webPort.toString(), cfg.speedKBps.toString(), perms,
+            cfg.linkPort.toString()
         ).joinToString("|")
     }
 
@@ -160,7 +163,8 @@ object ShareStore {
             users = users.ifEmpty { listOf(ShareUser("lanbox", "", Perms.ROLE_ADMIN, UserPerm.ADMIN)) },
             webPort = parts.getOrNull(6)?.toIntOrNull() ?: 8080,
             speedKBps = parts.getOrNull(7)?.toIntOrNull() ?: 0,
-            perms = perms
+            perms = perms,
+            linkPort = parts.getOrNull(9)?.toIntOrNull() ?: 9334
         )
     }.getOrDefault(ShareConfig())
 }

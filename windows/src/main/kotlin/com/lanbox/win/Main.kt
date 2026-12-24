@@ -12,6 +12,7 @@ import com.lanbox.win.data.AutoStart
 import com.lanbox.win.fsserver.FtpServer
 import com.lanbox.win.net.Discovery
 import com.lanbox.win.net.FtpRemote
+import com.lanbox.win.net.LinkShareServer
 import com.lanbox.win.net.RemoteClient
 import com.lanbox.win.net.RemoteEntry
 import com.lanbox.win.net.SmbRemote
@@ -27,6 +28,7 @@ import com.lanbox.win.ui.GlassRoot
 import com.lanbox.win.ui.MINT
 import com.lanbox.win.ui.NearbyDevices
 import com.lanbox.win.ui.PermissionSection
+import com.lanbox.win.ui.PublicLinkDialog
 import com.lanbox.win.ui.QrCard
 import com.lanbox.win.ui.TEXT_MAIN
 import com.lanbox.win.ui.TEXT_SUB
@@ -80,6 +82,73 @@ import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
 fun main(args: Array<String>) {
+    // --shot-link <输出png>：内部自检用，把公网直链弹窗离屏画成一张图
+    if (args.firstOrNull() == "--shot-link") {
+        val outPng = args.getOrNull(1) ?: "D:\\文件盒子\\link-shot.png"
+        System.setProperty("sun.java2d.uiScale", "1")
+        val srv = LinkShareServer(9334)
+        srv.start()
+        val file = File("D:\\文件盒子\\linktest\\hello.txt")
+        val dir = File("D:\\文件盒子\\linktest")
+        srv.create(file, "1234", 3600_000L)
+        srv.create(dir, "5678", 0L)
+        SwingUtilities.invokeAndWait {
+            val dlg = com.lanbox.win.ui.PublicLinkDialog(
+                javax.swing.JPanel(), { 9334 }, { srv }, { }
+            )
+            dlg.setLocation(40, 40)
+            dlg.isVisible = true
+        }
+        Thread.sleep(1200)
+        SwingUtilities.invokeAndWait {
+            val dlg = java.awt.Window.getWindows().filterIsInstance<java.awt.Dialog>()
+                .firstOrNull { it.title == "公网直链" }
+            if (dlg != null) {
+                val img = BufferedImage(dlg.width, dlg.height, BufferedImage.TYPE_INT_ARGB)
+                val g = img.createGraphics()
+                dlg.printAll(g)
+                g.dispose()
+                javax.imageio.ImageIO.write(img, "png", File(outPng))
+                println("SHOT=$outPng ${dlg.width}x${dlg.height}")
+                dlg.dispose()
+            }
+        }
+        srv.stop()
+        kotlin.system.exitProcess(0)
+        return
+    }
+    // --selftest-link <路径> [端口]：内部自检（不开界面，起直链服务后把各场景的令牌打出来）
+    val st = args.indexOfFirst { it.equals("--selftest-link", true) }
+    if (st >= 0) {
+        val target = File(args.getOrElse(st + 1) { "." })
+        val port = args.getOrNull(st + 2)?.toIntOrNull() ?: 9334
+        val fileTarget = if (target.isDirectory)
+            target.listFiles()?.firstOrNull { it.isFile } ?: target else target
+        val srv = LinkShareServer(port)
+        println("V6LIST=" + com.lanbox.win.net.PublicNet.globalIpv6().joinToString(",") { it.address })
+        val ok = srv.start()
+        println("start=$ok v4=${srv.boundV4} v6=${srv.boundV6} err=${srv.lastError}")
+        val withCode = srv.create(fileTarget, "1234", 3600_000L)
+        val noCode = srv.create(fileTarget, "", 3600_000L)
+        val expired = srv.create(fileTarget, "5678", 1L)
+        val dir = if (target.isDirectory) srv.create(target, "1234", 3600_000L) else null
+        val off = srv.create(fileTarget, "", 3600_000L).also { it.enabled = false }
+        println("FILE=${withCode.token}")
+        println("NOCODE=${noCode.token}")
+        println("EXPIRED=${expired.token}")
+        println("DIR=${dir?.token ?: "-"}")
+        println("OFF=${off.token}")
+        // 存档往返自检：存进去再读出来，条数与令牌要对得上（测完把原有数据写回）
+        runCatching {
+            val prev = com.lanbox.win.net.LinkStore.load()
+            com.lanbox.win.net.LinkStore.save(srv.list())
+            val back = com.lanbox.win.net.LinkStore.load()
+            println("STORE=${back.size}/${srv.list().size} tokenOk=${back.any { it.token == withCode.token }} codeOk=${back.any { it.code == "1234" }}")
+            com.lanbox.win.net.LinkStore.save(prev)
+        }
+        Thread.sleep(300_000L)
+        return
+    }
     // 高清屏适配：声明进程 DPI 感知 + 打开 Swing 的 UI 缩放，字体按矢量放大不发虚
     System.setProperty("sun.java2d.dpiaware", "true")
     System.setProperty("sun.java2d.uiScale.enabled", "true")
@@ -138,6 +207,8 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
     val shareInfo = label("未启动", 12f, TEXT_SUB)
     var ftpServerRef: FtpServer? = null
     var webServerRef: WebServer? = null
+    /** 公网直链服务（单文件 / 单文件夹），第一次生成链接时才启动 */
+    var linkServer: LinkShareServer? = null
     private var browsePanel: BrowsePanel? = null
     private var sharePanel: SharePanel? = null
     private var transfersPanel: TransfersPanel? = null
@@ -1057,6 +1128,7 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
     private var cfg: ShareConfig = ShareStore.load()
     private val portField = FieldRow("端口", "2121")
     private val webPortField = FieldRow("网页端口（浏览器直连）", "8080")
+    private val linkPortField = FieldRow("公网直链端口（单文件 / 文件夹）", "9334")
     private val speedField = FieldRow("限速 KB/s（0 = 不限）", "0")
     private val userField = FieldRow("默认账号", "lanbox")
     private val passField = FieldRow("密码", "至少 4 位", secret = true)
@@ -1087,6 +1159,7 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
 
         portField.setValue(cfg.port.toString())
         webPortField.setValue(cfg.webPort.toString())
+        linkPortField.setValue(cfg.linkPort.toString())
         speedField.setValue(cfg.speedKBps.toString())
         permSection.setPerms(cfg.perms)
         userField.setValue(users.first().user)
@@ -1190,6 +1263,14 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
             addRow(tlsBox)
             addRow(publicBox)
             addRow(autoStartBox)
+            addRow(linkPortField)
+            addRow(JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
+                isOpaque = false
+                add(GlassButton("公网直链（单文件 / 文件夹）", small = true).apply {
+                    addActionListener { openLinkDialog() }
+                })
+                add(label("令牌 + 提取码 + 有效期，随时可改 / 可关", 10.5f, TEXT_SUB))
+            })
             // 填中部的空白：小贴士玻璃块
             add(TipBox(listOf(
                 "手机和电脑连同一个路由器 / WiFi，才能在局域网里互传",
@@ -1330,6 +1411,18 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
     fun autoStartIfNeeded() {
         val running = frame.ftpServerRef?.running == true
         if (cfg.autoStart && !running) toggleShare()
+        restoreLinksIfAny()
+    }
+
+    /** 上次退出时还没过期的直链，启动后照样能打开（令牌、提取码、有效期都不变） */
+    private fun restoreLinksIfAny() {
+        if (frame.linkServer != null) return
+        val saved = com.lanbox.win.net.LinkStore.load()
+        if (saved.none { it.alive }) return
+        com.lanbox.win.net.LinkShareServer(cfg.linkPort.coerceIn(1, 65535)).let { srv ->
+            saved.forEach { srv.restore(it) }
+            if (srv.start()) frame.linkServer = srv
+        }
     }
 
     private fun defaultShareDir(): File =
@@ -1520,6 +1613,7 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
         cfg = cfg.copy(
             port = portField.value().toIntOrNull() ?: 2121,
             webPort = webPortField.value().toIntOrNull() ?: 8080,
+            linkPort = (linkPortField.value().toIntOrNull() ?: 9334).coerceIn(1, 65535),
             speedKBps = (speedField.value().toIntOrNull() ?: 0).coerceAtLeast(0),
             tls = tlsBox.isSelected,
             root = cfg.root,
@@ -1528,6 +1622,17 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
             perms = permSection.getPerms()
         )
         ShareStore.save(cfg)
+    }
+
+    /** 公网直链：挑单个文件或文件夹，生成令牌链接（令牌 + 提取码 + 有效期） */
+    fun openLinkDialog() {
+        persist()
+        PublicLinkDialog(
+            this,
+            portProvider = { linkPortField.value().toIntOrNull() ?: 9334 },
+            serverRef = { frame.linkServer },
+            rememberServer = { frame.linkServer = it }
+        ).isVisible = true
     }
 
     private fun toggleShare() {
