@@ -20,6 +20,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="直链盒子"
         android:requestLegacyExternalStorage="true"
+        android:usesCleartextTraffic="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.LanBoxLink"
         tools:targetApi="34">

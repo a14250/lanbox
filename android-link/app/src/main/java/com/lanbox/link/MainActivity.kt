@@ -75,6 +75,7 @@ import com.lanbox.link.net.deviceOf
 import com.lanbox.link.net.LinkItem
 import com.lanbox.link.net.LinkUrl
 import com.lanbox.link.net.PublicNet
+import com.lanbox.link.net.Reach
 import com.lanbox.link.net.sizeText
 import com.lanbox.link.net.timeText
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +99,9 @@ private val CYAN = Color(0xFF22D3EE)
 private val VIOLET = Color(0xFFA78BFA)
 private val MINT = Color(0xFF34D399)
 private val WARN = Color(0xFFF87171)
+
+/** 一条地址的可达性探测结果：ok=null 表示正在测 */
+private data class ProbeUi(val ok: Boolean?, val note: String)
 
 private val TTL_NAMES = listOf(
     3600_000L to "1 小时",
@@ -291,6 +295,8 @@ private fun App() {
     var pubV4 by remember { mutableStateOf<String?>(null) }
     var v6 by remember { mutableStateOf(PublicNet.globalIpv6()) }
     var hbOk by remember { mutableStateOf<Boolean?>(null) }
+    var probes by remember { mutableStateOf<Map<String, ProbeUi>>(emptyMap()) }
+    var probeKey by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(tick / 3) {
         val srv = LinkHub.server
@@ -298,7 +304,7 @@ private fun App() {
             val ls = srv.list()
             links = ls
             withContext(Dispatchers.IO) {
-                addrMap = ls.associate { it.token to srv.linksOf(it, includeLocals = true) }
+                addrMap = ls.associate { it.token to srv.allV6(it) }
                 recMap = ls.associate { it.token to srv.downloads(it) }
                 ipv4 = PublicNet.localIpv4()
                 pubV4 = PublicNet.publicIpv4()
@@ -311,6 +317,40 @@ private fun App() {
             withContext(Dispatchers.IO) {
                 ipv4 = PublicNet.localIpv4()
                 v6 = PublicNet.globalIpv6()
+            }
+        }
+    }
+
+    // 可达性探测：生成直链后立刻测一轮，之后每 4 秒复测一次；每条地址各自标绿（可达）/ 标红（不可达）
+    LaunchedEffect(probeKey, tick / 4) {
+        val srv = LinkHub.server
+        if (srv == null || !srv.running) {
+            probes = emptyMap()
+            return@LaunchedEffect
+        }
+        val urls = withContext(Dispatchers.IO) {
+            srv.list().flatMap { srv.allV6(it) }.map { it.url }.distinct()
+        }
+        if (urls.isEmpty()) {
+            probes = emptyMap()
+            return@LaunchedEffect
+        }
+        // 老结果先留着（复测时不闪「检测中」），只给新出现的地址补一个占位
+        val known = probes
+        if (urls.any { known[it] == null }) {
+            probes = urls.associateWith { known[it] ?: ProbeUi(null, "检测中…") }
+        }
+        probes = withContext(Dispatchers.IO) {
+            val egress = PublicNet.publicIpv6()
+            urls.associateWith { u ->
+                val r = Reach.ping(u)
+                val host = Reach.hostOf(u)
+                when {
+                    !r.ok -> ProbeUi(false, "不可达 · " + r.note)
+                    egress != null && !host.equals(egress, true) -> ProbeUi(false, "不可达 · 不是出口地址")
+                    egress == null -> ProbeUi(true, "可达 · ${r.ms} ms（出口未确认）")
+                    else -> ProbeUi(true, "可达 · ${r.ms} ms")
+                }
             }
         }
     }
@@ -343,7 +383,7 @@ private fun App() {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("直链盒子", color = TEXT_MAIN, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                    Tag("单个文件或文件夹 · 令牌 + 提取码 + 有效期 · IPv4 / IPv6")
+                    Tag("单个文件或文件夹 · 令牌 + 提取码 + 有效期 · 只发 IPv6 · 自动测可达性")
                 }
                 Box(
                     Modifier
@@ -386,7 +426,7 @@ private fun App() {
                     StatusLine(
                         "公网 IPv6",
                         if (v6.isEmpty()) "没有（这个网络拿不到 IPv6，直链出不去）"
-                        else "${v6.size} 个 · 对外只用出口那一条"
+                        else "${v6.size} 个 · 卡片里逐条标可达 / 不可达"
                     )
                     if (v6.isEmpty()) {
                         Spacer(Modifier.height(6.dp))
@@ -529,9 +569,10 @@ private fun App() {
                                 msg = "服务没起来，先点上面的启动" to WARN
                             } else {
                                 LinkHub.persist()
-                                msg = "已生成：${item.name}" to MINT
+                                msg = "已生成：${item.name} · 正在测各地址可达性" to MINT
                                 picked = null
                                 code = randomCode()
+                                probeKey++
                                 tick++
                             }
                         }
@@ -560,6 +601,7 @@ private fun App() {
                 LinkCard(
                     item = item,
                     rows = (addrMap[item.token] ?: emptyList()).filter { it.channel == Channel.V6 },
+                    probes = probes,
                     records = recMap[item.token] ?: emptyList(),
                     onClearRecords = {
                         LinkHub.server?.clearDownloads(item)
@@ -673,8 +715,10 @@ private fun App() {
     }
 
     qrTarget?.let { item ->
-        val url = (addrMap[item.token] ?: emptyList())
-            .firstOrNull { item.open(it.channel) }?.url
+        val openRows = (addrMap[item.token] ?: emptyList()).filter { item.open(it.channel) }
+        val url = (openRows.firstOrNull { probes[it.url]?.ok == true }
+            ?: openRows.firstOrNull { it.tag.contains("出口") }
+            ?: openRows.firstOrNull())?.url
         AlertDialog(
             onDismissRequest = { qrTarget = null },
             title = { Text("扫码下载 · ${item.name}", color = TEXT_MAIN, fontSize = 16.sp) },
@@ -793,6 +837,7 @@ private fun StatusLine(label: String, value: String) {
 private fun LinkCard(
     item: LinkItem,
     rows: List<LinkUrl>,
+    probes: Map<String, ProbeUi>,
     records: List<DlRecord>,
     onClearRecords: () -> Unit,
     onCopy: (String) -> Unit,
@@ -828,36 +873,71 @@ private fun LinkCard(
 
             rows.forEach { lu ->
                 val on = item.open(lu.channel)
-                Row(
+                val pr = probes[lu.url]
+                val stColor = when {
+                    !on -> TEXT_SUB.copy(alpha = 0.55f)
+                    pr?.ok == true -> MINT
+                    pr?.ok == false -> WARN
+                    else -> TEXT_SUB
+                }
+                Column(
                     Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(vertical = 3.dp)
                 ) {
-                    Text(
-                        if (lu.tag.contains("备用")) "公网 IPv6·备用" else lu.tag,
-                        color = if (on) TEXT_SUB else WARN, fontSize = 11.sp, modifier = Modifier.width(96.dp)
-                    )
-                    Pill(if (on) "开" else "关", on) { onToggleChannel(lu.channel, !on) }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        shortUrl(lu.url),
-                        color = if (on) CYAN else TEXT_SUB.copy(alpha = 0.55f),
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable(enabled = on) { onCopy(lu.url) }
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "复制",
-                        color = if (on) VIOLET else TEXT_SUB.copy(alpha = 0.4f),
-                        fontSize = 11.sp,
-                        modifier = Modifier.clickable(enabled = on) { onCopy(lu.url) }
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            lu.tag,
+                            color = if (on) TEXT_SUB else WARN, fontSize = 11.sp, modifier = Modifier.width(96.dp)
+                        )
+                        Pill(if (on) "开" else "关", on) { onToggleChannel(lu.channel, !on) }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            shortUrl(lu.url),
+                            color = when {
+                                !on -> TEXT_SUB.copy(alpha = 0.55f)
+                                pr?.ok == true -> MINT
+                                pr?.ok == false -> WARN
+                                else -> CYAN
+                            },
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable(enabled = on) { onCopy(lu.url) }
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "复制",
+                            color = if (on) VIOLET else TEXT_SUB.copy(alpha = 0.4f),
+                            fontSize = 11.sp,
+                            modifier = Modifier.clickable(enabled = on) { onCopy(lu.url) }
+                        )
+                    }
+                    // 可达性：绿点=可达，红点=不可达（附原因）
+                    Row(
+                        Modifier.padding(start = 138.dp, top = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(stColor)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            when {
+                                !on -> "这一路已关，外面访问会被拒"
+                                pr == null -> "检测中…"
+                                else -> pr.note
+                            },
+                            color = stColor,
+                            fontSize = 10.sp
+                        )
+                    }
                 }
             }
 
@@ -879,8 +959,12 @@ private fun LinkCard(
                     if (item.code.isNotEmpty()) sb.append("提取码：").append(item.code).append('\n')
                     if (item.expireAt > 0) sb.append("有效期至：").append(timeText(item.expireAt)).append('\n')
                     val on = rows.filter { item.open(it.channel) }
-                    if (on.isEmpty()) sb.append("（公网那几路都关着）\n")
-                    else on.forEach { sb.append(it.tag).append("：").append(it.url).append('\n') }
+                    // 只发当前探测「可达」的地址；一条都没测通就退回出口那条
+                    val good = on.filter { probes[it.url]?.ok == true }
+                    val use = if (good.isNotEmpty()) good
+                    else on.filter { it.tag.contains("出口") }.ifEmpty { on.take(1) }
+                    if (use.isEmpty()) sb.append("（公网那几路都关着）\n")
+                    else use.forEach { sb.append(it.tag).append("：").append(it.url).append('\n') }
                     onCopy(sb.toString().trim())
                 }
                 Spacer(Modifier.width(8.dp))

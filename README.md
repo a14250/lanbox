@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-2ea44f)
 ![Kotlin](https://img.shields.io/badge/Kotlin-1.9.24-7F52FF)
 
-> Windows 端 v3.7.4，Android 端 v2.9.2，直链盒子 v1.3。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
+> Windows 端 v3.7.4，Android 端 v2.9.2，直链盒子 v1.4。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
 
 ---
 
@@ -66,7 +66,8 @@
 只做公网直链一件事的精简版，用来在手机上验证直链（`com.lanbox.link`，包名与文件盒子不同，可以与它并存）：
 
 - 选一个文件或整个文件夹 → 生成公网下载地址；令牌 + 提取码 + 有效期、三件套访问控制与 PC 端一致
-- **只给 IPv6 地址**：手机拿到公网 IPv6 才能被外网访问，面板只显示出口 IPv6 那一条，不做无用的 IPv4 / 局域网地址
+- **只给 IPv6 地址**：手机拿到公网 IPv6 才能被外网访问，不做无用的 IPv4 / 局域网地址；本机全部全局 IPv6 候选都列在卡片里
+- **生成直链后自动测可达性**：每条地址都经该地址真发一次 HTTP `/ping`，通了标**绿**（可达 · xx ms），超时 / 连不上 / 不是出口地址标**红**并写原因；每 4 秒复测，进程被冻结也会立刻变红；复制分享与二维码只用当前可达的地址
 - 每条直链同样带**下载记录**（时间 / 设备 / 通道 / IP / 字节数 / 是否分片），面板里可展开全部、可清空
 - 前台服务 + 唤醒锁保活，并提供「免电池优化」引导，避免息屏几分钟后进程被系统冻结、端口在听却不回包
 
@@ -177,7 +178,7 @@ gradle assembleRelease
 | 平台 | 版本 | 安装包 |
 | --- | --- | --- |
 | Windows | v3.7.4 | [LanBox-Windows-v3.7.4-exe-x64.zip](../../releases/download/windows-v3.7.4/LanBox-Windows-v3.7.4-exe-x64.zip) |
-| Android · 直链盒子 | v1.3 | [LinkBox-Android-v1.3.apk](../../releases/download/android-link-v1.3/LinkBox-Android-v1.3.apk) |
+| Android · 直链盒子 | v1.4 | [LinkBox-Android-v1.4.apk](../../releases/download/android-link-v1.4/LinkBox-Android-v1.4.apk) |
 | Android · 文件盒子 | v2.9.2 | [LanBox-Android-v2.9.2.apk](../../releases/download/android-v2.9.2/LanBox-Android-v2.9.2.apk) |
 
 - Windows：免安装，解压后运行 `文件盒子.exe`，内置运行时，支持 Windows 10 / 11

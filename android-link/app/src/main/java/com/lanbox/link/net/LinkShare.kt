@@ -385,6 +385,26 @@ class LinkShareServer(port: Int) {
         return out
     }
 
+    /**
+     * 本机全部全局 IPv6 候选地址（界面把每一条都列出来，并逐条探测可达性：绿=可达 / 红=不可达）。
+     * 与出口一致的那条标「出口」；其它标「非出口」——运营商一般只放行出口那条，非出口的从外面连不上。
+     */
+    fun allV6(item: LinkItem): List<LinkUrl> {
+        val out = ArrayList<LinkUrl>()
+        val pub6 = PublicNet.publicIpv6()
+        PublicNet.globalIpv6().forEach { v6 ->
+            val egress = pub6 != null && v6.address.equals(pub6, true)
+            out.add(
+                LinkUrl(
+                    if (egress) "公网 IPv6·出口" else "公网 IPv6·非出口",
+                    "http://[${v6.address}]:$port/s/${item.token}",
+                    Channel.V6
+                )
+            )
+        }
+        return out
+    }
+
     // ---------------- HTTP ----------------
 
     private inner class Req(
@@ -1130,6 +1150,50 @@ object PublicNet {
             cachedAt = now
         }
         return ip
+    }
+}
+
+// ---------------- 可达性探测 ----------------
+
+/**
+ * 从本机经某条链地址请求一次 /ping：真正走一遍 TCP + HTTP（不是 127.0.0.1 回环），
+ * 能拿到 200 才算「这条地址上服务在应答」；进程被系统冻结时会超时，据此标红。
+ */
+object Reach {
+    class Result(val ok: Boolean, val ms: Long, val note: String)
+
+    /** http://[240e:..]:9334/s/令牌 → http://[240e:..]:9334/ping */
+    fun pingUrl(linkUrl: String): String = linkUrl.substringBefore("/s/").trimEnd('/') + "/ping"
+
+    /** 从链接里取出主机地址（IPv6 去掉方括号，IPv4 去掉端口） */
+    fun hostOf(linkUrl: String): String {
+        val authority = linkUrl.substringAfter("://").substringBefore("/")
+        return if (authority.startsWith("[")) authority.substringAfter("[").substringBefore("]")
+        else authority.substringBefore(":")
+    }
+
+    fun ping(linkUrl: String, timeoutMs: Int = 2500): Result {
+        val t0 = System.nanoTime()
+        fun spent() = (System.nanoTime() - t0) / 1_000_000
+        return try {
+            val c = URL(pingUrl(linkUrl)).openConnection() as HttpURLConnection
+            c.connectTimeout = timeoutMs
+            c.readTimeout = timeoutMs
+            c.useCaches = false
+            c.setRequestProperty("User-Agent", "LanBoxLink probe")
+            try {
+                val code = c.responseCode
+                val body = if (code == 200) c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } else ""
+                if (code == 200 && body.contains("\"ok\":true")) Result(true, spent(), "")
+                else Result(false, spent(), "应答异常 $code")
+            } finally {
+                runCatching { c.disconnect() }
+            }
+        } catch (e: java.net.SocketTimeoutException) {
+            Result(false, spent(), "超时无应答")
+        } catch (e: Exception) {
+            Result(false, spent(), "连不上")
+        }
     }
 }
 
