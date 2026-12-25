@@ -13,6 +13,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -218,69 +223,18 @@ fun BrowseScreen(config: ServerConfig, onBack: () -> Unit, onOpenTransfers: () -
         }
     }
 
-    LiquidBackground {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 16.dp)
-        ) {
-            Spacer(Modifier.height(6.dp))
-            // 顶栏：返回 / 居中标题 / 右侧操作（Apple 风格三段式导航栏）
-            Box(Modifier.fillMaxWidth().height(44.dp)) {
-                Text(
-                    "‹ 返回",
-                    color = AccentCyan,
-                    fontSize = 14.sp,
+    val backdrop = rememberLanGlassBackdrop()
+    Box(Modifier.fillMaxSize()) {
+        // ---------- 内容层：列表 / 状态都画在底图上，供顶栏玻璃采样 ----------
+        Box(Modifier.fillMaxSize().lanBoxSource(backdrop)) {
+            LiquidBackground {
+                Column(
                     modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .clickable { onBack() }
-                        .padding(vertical = 8.dp, horizontal = 4.dp)
-                )
-                Text(
-                    config.name,
-                    color = GlassText,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.align(Alignment.CenterEnd)
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = 16.dp)
                 ) {
-                    if (selectMode) {
-                        Text(
-                            "完成",
-                            color = AccentCyan,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .clickable { exitSelectMode() }
-                                .padding(vertical = 8.dp, horizontal = 6.dp)
-                        )
-                    } else {
-                        if (entries.isNotEmpty()) {
-                            Text(
-                                "多选",
-                                color = AccentCyan,
-                                fontSize = 13.sp,
-                                modifier = Modifier
-                                    .clickable(enabled = !busy && client != null) { selectMode = true }
-                                    .padding(vertical = 8.dp, horizontal = 6.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text(
-                            if (busy) "处理中…" else "刷新",
-                            color = if (busy) TextSecondary else AccentCyan,
-                            fontSize = 13.sp,
-                            modifier = Modifier
-                                .clickable(enabled = !busy) { scope.launch { refresh(path) } }
-                                .padding(vertical = 8.dp, horizontal = 6.dp)
-                        )
-                    }
-                }
-            }
+                    Spacer(Modifier.height(74.dp))   // 给悬浮玻璃顶栏让位
 
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 4.dp)) {
                 Text(
@@ -453,7 +407,77 @@ fun BrowseScreen(config: ServerConfig, onBack: () -> Unit, onOpenTransfers: () -
                     ) { showMkdir = true }
                 }
             }
-            Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(14.dp))
+                }
+            }
+        }
+
+        // ---------- 浮层：液态玻璃顶栏（返回 / 标题 / 操作） ----------
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            GlassTopBar(
+                backdrop = backdrop,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(26.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                // 返回：胶囊按钮
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(percent = 50))
+                        .clickable { onBack() }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Text("‹ 返回", color = AccentCyan, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Text(
+                    config.name,
+                    color = GlassText,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f).padding(horizontal = 6.dp)
+                )
+                if (selectMode) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .clickable { exitSelectMode() }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text("完成", color = AccentCyan, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    if (entries.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(percent = 50))
+                                .clickable(enabled = !busy && client != null) { selectMode = true }
+                                .padding(horizontal = 10.dp, vertical = 10.dp)
+                        ) {
+                            Text("多选", color = AccentCyan, fontSize = 13.sp)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .clickable(enabled = !busy) { scope.launch { refresh(path) } }
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            if (busy) "处理中…" else "刷新",
+                            color = if (busy) TextSecondary else AccentCyan,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
         }
     }
 

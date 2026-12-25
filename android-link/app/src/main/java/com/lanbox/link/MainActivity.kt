@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +23,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -67,6 +70,50 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.window.DialogWindowProvider
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberCanvasBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
+import com.kyant.backdrop.shadow.Shadow
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import com.lanbox.link.net.Channel
@@ -93,15 +140,18 @@ import java.util.Date
 import java.util.Locale
 import kotlin.random.Random
 
-// ---------------- 配色 ----------------
-private val BG = Color(0xFF0A0E18)
-private val BG2 = Color(0xFF111A2E)
-private val TEXT_MAIN = Color(0xFFEAF2FF)
-private val TEXT_SUB = Color(0xFF9FB0C8)
-private val CYAN = Color(0xFF22D3EE)
-private val VIOLET = Color(0xFFA78BFA)
-private val MINT = Color(0xFF34D399)
-private val WARN = Color(0xFFF87171)
+// ---------------- 配色（跟随系统深浅色自动切换） ----------------
+private object LgPalette { var dark by mutableStateOf(true) }
+private val isDark: Boolean get() = LgPalette.dark
+
+private val BG: Color get() = if (isDark) Color(0xFF040718) else Color(0xFFEAF2FD)
+private val BG2: Color get() = if (isDark) Color(0xFF101236) else Color(0xFFD9E7FA)
+private val TEXT_MAIN: Color get() = if (isDark) Color(0xFFF4F8FF) else Color(0xFF0A1A2E)
+private val TEXT_SUB: Color get() = if (isDark) Color(0xB3FFFFFF) else Color(0x99102036)
+private val CYAN: Color get() = if (isDark) Color(0xFF6FE3FF) else Color(0xFF0B7DB8)
+private val VIOLET: Color get() = if (isDark) Color(0xFF9B8BFF) else Color(0xFF5A5FE6)
+private val MINT: Color get() = if (isDark) Color(0xFF5BE0C4) else Color(0xFF0B957C)
+private val WARN: Color get() = if (isDark) Color(0xFFFF7A8A) else Color(0xFFC63A4B)
 
 /** 一条地址的可达性探测结果：ok=null 表示正在测 */
 private data class ProbeUi(val ok: Boolean?, val note: String)
@@ -126,6 +176,7 @@ class MainActivity : ComponentActivity() {
         }
         // 进来就把服务拉起来：存档里的直链立即可用
         if (allFilesAllowed(this)) LinkService.start(this)
+        enableEdgeToEdge()
         setContent { App() }
     }
 
@@ -139,73 +190,163 @@ class MainActivity : ComponentActivity() {
 private fun allFilesAllowed(ctx: android.content.Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
 
-// ---------------- 主题化小组件 ----------------
+// ---------------- 液态玻璃小组件 ----------------
 
+/** 页面底图：深浅两套渐变 + 三团缓慢漂移的光斑，给浮层玻璃当采样源 */
 @Composable
-private fun Screen(inner: @Composable () -> Unit) {
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(BG, BG2, BG)))
-    ) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        listOf(CYAN.copy(alpha = 0.10f), Color.Transparent),
-                    )
-                )
-        )
+private fun LiquidBg(inner: @Composable BoxScope.() -> Unit) {
+    val dark = isDark
+    val transition = rememberInfiniteTransition(label = "liquid")
+    val t by transition.animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(18000, easing = LinearEasing), RepeatMode.Reverse),
+        label = "t"
+    )
+    val base = if (dark) listOf(Color(0xFF040718), Color(0xFF101236), Color(0xFF061126))
+    else listOf(Color(0xFFEAF2FD), Color(0xFFD9E7FA), Color(0xFFF0F5FD))
+    val a = if (dark) Color(0xFF6FE3FF).copy(alpha = 0.22f) else Color(0xFF5CC8F5).copy(alpha = 0.34f)
+    val b = if (dark) Color(0xFF9B8BFF).copy(alpha = 0.22f) else Color(0xFF8F8DF5).copy(alpha = 0.28f)
+    val c = if (dark) Color(0xFF5BE0C4).copy(alpha = 0.10f) else Color(0xFF7FE3CE).copy(alpha = 0.20f)
+    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(base))) {
+        Canvas(Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val ca = Offset(w * (0.18f + 0.16f * t), h * (0.16f + 0.04f * t))
+            drawCircle(Brush.radialGradient(listOf(a, Color.Transparent), center = ca, radius = w * 0.78f), w * 0.78f, ca)
+            val cb = Offset(w * (0.88f - 0.22f * t), h * (0.68f + 0.06f * t))
+            drawCircle(Brush.radialGradient(listOf(b, Color.Transparent), center = cb, radius = w * 0.85f), w * 0.85f, cb)
+            val cc = Offset(w * (0.1f + 0.5f * t), h * 0.95f)
+            drawCircle(Brush.radialGradient(listOf(c, Color.Transparent), center = cc, radius = w * 0.7f), w * 0.7f, cc)
+        }
         inner()
     }
 }
 
+/** 真实液态玻璃表面：采样 [backdrop] 做提饱和 + 模糊 + 折射 + 高光 + 投影 */
+@Composable
+private fun GlassSurface(
+    backdrop: LayerBackdrop?,
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(30.dp),
+    content: @Composable BoxScope.() -> Unit
+) {
+    val dark = isDark
+    val tint = if (dark) Color.White.copy(alpha = 0.085f) else Color.White.copy(alpha = 0.50f)
+    val shadowColor = if (dark) Color.Black.copy(alpha = 0.42f) else Color(0xFF1B3A66).copy(alpha = 0.20f)
+    val glassMod: Modifier = if (backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Modifier.drawBackdrop(
+            backdrop = backdrop,
+            shape = { shape },
+            effects = {
+                vibrancy()
+                blur(15.dp.toPx())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    lens(18.dp.toPx(), 24.dp.toPx())
+                }
+            },
+            highlight = { Highlight(width = 1.dp, blurRadius = 0.5.dp, alpha = if (dark) 0.85f else 0.55f) },
+            shadow = { Shadow(radius = 22.dp, color = shadowColor) },
+            onDrawSurface = { drawRect(tint) }
+        )
+    } else {
+        val fallback = if (dark) Color(0xFF111A33).copy(alpha = 0.92f) else Color(0xFFF8FBFF).copy(alpha = 0.95f)
+        Modifier
+            .shadow(22.dp, shape, clip = false, ambientColor = shadowColor, spotColor = shadowColor)
+            .clip(shape)
+            .background(fallback)
+            .border(1.dp, Color.White.copy(alpha = if (dark) 0.20f else 0.75f), shape)
+    }
+    Box(modifier.then(glassMod).clip(shape), content = content)
+}
+
+/** 悬浮玻璃顶栏 */
+@Composable
+private fun GlassTopBar(
+    backdrop: LayerBackdrop?,
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(28.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    GlassSurface(backdrop = backdrop, modifier = modifier, shape = shape) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            content = content
+        )
+    }
+}
+
+/** 信息卡片（实色材质 + 镜面细边 + 投影）—— 列表和表单用材质，不做玻璃叠玻璃 */
 @Composable
 private fun GlassCard(
     modifier: Modifier = Modifier,
     padding: Int = 16,
     inner: @Composable () -> Unit
 ) {
+    val dark = isDark
+    val shape = RoundedCornerShape(22.dp)
+    val fill = if (dark) Brush.verticalGradient(listOf(Color(0xFF15203C), Color(0xFF0D152B)))
+    else Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFF3F8FF)))
+    val borderBrush = if (dark) Brush.linearGradient(listOf(Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.05f)))
+    else Brush.linearGradient(listOf(Color.White, Color(0xFF0A1A2E).copy(alpha = 0.08f)))
+    val shadowColor = if (dark) Color.Black.copy(alpha = 0.45f) else Color(0xFF1B3A66).copy(alpha = 0.16f)
     Box(
         modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.085f), Color.White.copy(alpha = 0.035f))
-                )
-            )
-            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(22.dp))
+            .shadow(if (dark) 14.dp else 10.dp, shape, clip = false, ambientColor = shadowColor, spotColor = shadowColor)
+            .clip(shape)
+            .background(fill)
+            .border(1.dp, borderBrush, shape)
             .padding(padding.dp)
     ) { inner() }
 }
 
+/** 胶囊按钮：主按钮青紫渐变带辉光，次按钮半透明玻璃片；按下回弹 */
 @Composable
 private fun Btn(
     text: String,
+    modifier: Modifier = Modifier,
     primary: Boolean = false,
     small: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(if (small) 14.dp else 18.dp)
+    val dark = isDark
+    val shape = RoundedCornerShape(percent = 50)
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.955f else 1f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 900f),
+        label = "btnPress"
+    )
+    val gradA = if (dark) Color(0xFF6FE3FF) else Color(0xFF2E9BE0)
+    val gradB = if (dark) Color(0xFF9B8BFF) else Color(0xFF6C6BF2)
+    val fill = if (primary) Brush.horizontalGradient(listOf(gradA, gradB))
+    else if (dark) Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.07f)))
+    else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.92f), Color.White.copy(alpha = 0.68f)))
+    val stroke = if (primary) Color.White.copy(alpha = 0.35f)
+    else if (dark) Color.White.copy(alpha = 0.20f) else Color(0xFF0A1A2E).copy(alpha = 0.12f)
+    var m = modifier.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+        alpha = if (enabled) 1f else 0.45f
+    }
+    if (primary && enabled) {
+        m = m.shadow(14.dp, shape, clip = false, ambientColor = gradA.copy(alpha = 0.55f), spotColor = gradB.copy(alpha = 0.45f))
+    }
     Box(
-        Modifier
+        modifier = m
             .clip(shape)
-            .background(
-                if (primary) Brush.horizontalGradient(listOf(CYAN, VIOLET))
-                else Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.06f))
-                )
-            )
-            .border(1.dp, Color.White.copy(alpha = if (primary) 0.35f else 0.14f), shape)
-            .clickable(enabled = enabled) { onClick() }
-            .padding(horizontal = if (small) 12.dp else 18.dp, vertical = if (small) 7.dp else 11.dp)
+            .background(fill)
+            .border(1.dp, stroke, shape)
+            .clickable(interactionSource = interaction, indication = null, enabled = enabled) { onClick() }
+            .padding(horizontal = if (small) 13.dp else 18.dp, vertical = if (small) 7.dp else 12.dp),
+        contentAlignment = Alignment.Center
     ) {
         Text(
             text,
-            color = if (primary) Color(0xFF06121F) else TEXT_MAIN,
+            color = if (primary) (if (dark) Color(0xFF04101F) else Color.White) else TEXT_MAIN,
             fontSize = if (small) 12.sp else 14.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
@@ -218,31 +359,34 @@ private fun Tag(text: String, color: Color = TEXT_SUB) {
     Text(text, color = color, fontSize = 11.sp)
 }
 
+/** 每一路地址的开关：开=青紫渐变胶囊，关=暗底红字 */
 @Composable
 private fun Pill(text: String, on: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(11.dp)
+    val dark = isDark
+    val shape = RoundedCornerShape(percent = 50)
+    val grad = if (dark) listOf(Color(0xFF6FE3FF), Color(0xFF9B8BFF)) else listOf(Color(0xFF2E9BE0), Color(0xFF6C6BF2))
+    val bg by animateColorAsState(
+        targetValue = if (on) Color.Transparent else (if (dark) Color.White.copy(alpha = 0.10f) else Color(0xFF0A1A2E).copy(alpha = 0.06f)),
+        label = "pillBg"
+    )
     Box(
         Modifier
             .clip(shape)
-            .background(
-                if (on) Brush.horizontalGradient(listOf(CYAN, VIOLET))
-                else Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.05f))
-                )
-            )
-            .border(1.dp, Color.White.copy(alpha = if (on) 0.35f else 0.12f), shape)
-            .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .background(if (on) Brush.horizontalGradient(grad) else SolidColor(bg))
+            .border(1.dp, if (on) Color.White.copy(alpha = 0.35f) else WARN.copy(alpha = 0.45f), shape)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onClick() }
+            .padding(horizontal = 11.dp, vertical = 4.dp)
     ) {
         Text(
             if (on) "开" else "关",
-            color = if (on) Color(0xFF06121F) else WARN,
+            color = if (on) (if (dark) Color(0xFF04101F) else Color.White) else WARN,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold
         )
     }
 }
 
+/** 实底输入框 + 聚焦高亮描边（不做成玻璃，保证可读） */
 @Composable
 private fun Field(
     value: String,
@@ -251,34 +395,121 @@ private fun Field(
     modifier: Modifier = Modifier,
     numeric: Boolean = false
 ) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = { v ->
-            onChange(if (numeric) v.filter { it.isDigit() }.take(5) else v.take(8))
-        },
-        label = { Text(label, fontSize = 12.sp) },
-        singleLine = true,
-        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 15.sp, color = TEXT_MAIN),
-        shape = RoundedCornerShape(14.dp),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = TEXT_MAIN,
-            unfocusedTextColor = TEXT_MAIN,
-            focusedBorderColor = CYAN,
-            unfocusedBorderColor = Color.White.copy(alpha = 0.18f),
-            focusedLabelColor = CYAN,
-            unfocusedLabelColor = TEXT_SUB,
-            cursorColor = CYAN,
-            focusedContainerColor = Color.White.copy(alpha = 0.05f),
-            unfocusedContainerColor = Color.White.copy(alpha = 0.03f),
-        ),
-        modifier = modifier
+    val dark = isDark
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(15.dp)
+    val accent = CYAN
+    val stroke by animateColorAsState(
+        targetValue = if (focused) accent else (if (dark) Color.White.copy(alpha = 0.14f) else Color(0xFF0A1A2E).copy(alpha = 0.14f)),
+        label = "fieldStroke"
     )
+    val fieldBg = if (dark) Color(0xFF0A1124) else Color.White
+    Column(modifier) {
+        Text(
+            label, color = if (focused) accent else TEXT_SUB, fontSize = 11.sp,
+            modifier = Modifier.padding(start = 4.dp, bottom = 5.dp)
+        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .then(
+                    if (focused) Modifier.shadow(8.dp, shape, clip = false, ambientColor = accent.copy(alpha = 0.45f), spotColor = accent.copy(alpha = 0.35f))
+                    else Modifier
+                )
+                .clip(shape)
+                .background(fieldBg)
+                .border(if (focused) 1.6.dp else 1.dp, stroke, shape)
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = { v -> onChange(if (numeric) v.filter { it.isDigit() }.take(5) else v.take(8)) },
+                singleLine = true,
+                textStyle = TextStyle(fontSize = 15.sp, color = TEXT_MAIN),
+                cursorBrush = SolidColor(accent),
+                modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+            )
+        }
+    }
+}
+
+/** 弹窗背后的系统级背景模糊（Android 12+） */
+@Composable
+private fun DialogBlur(dim: Float = 0.46f) {
+    val view = LocalView.current
+    LaunchedEffect(Unit) {
+        val provider = view.parent as? DialogWindowProvider ?: return@LaunchedEffect
+        val w = provider.window ?: return@LaunchedEffect
+        w.setDimAmount(dim)
+        w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) runCatching { w.setBackgroundBlurRadius(56) }
+    }
+}
+
+/**
+ * 弹窗玻璃卡片：弹窗是独立窗口采不到页面图层，自带一张「壁纸底」做 Backdrop，
+ * 在壁纸上真的走 blur + lens + 高光；低版本退化成实色磨砂。
+ */
+@Composable
+private fun GlassDialogCard(
+    modifier: Modifier = Modifier,
+    padding: Int = 18,
+    inner: @Composable ColumnScope.() -> Unit
+) {
+    val dark = isDark
+    val shape = RoundedCornerShape(28.dp)
+    val wallpaper = rememberCanvasBackdrop {
+        if (dark) drawRect(Brush.verticalGradient(listOf(Color(0xFF040718), Color(0xFF1A1748), Color(0xFF081327))))
+        else drawRect(Brush.verticalGradient(listOf(Color(0xFFE6F0FD), Color(0xFFCBDDF9), Color(0xFFEFF5FD))))
+        drawCircle(
+            brush = Brush.radialGradient(
+                listOf(if (dark) Color(0xFF6FE3FF).copy(alpha = 0.50f) else Color(0xFF4FC0F0).copy(alpha = 0.55f), Color.Transparent),
+                center = Offset(size.width * 0.12f, size.height * 0.08f), radius = size.width * 0.85f
+            ),
+            radius = size.width * 0.85f, center = Offset(size.width * 0.12f, size.height * 0.08f)
+        )
+        drawCircle(
+            brush = Brush.radialGradient(
+                listOf(if (dark) Color(0xFF9B8BFF).copy(alpha = 0.50f) else Color(0xFF8F8DF5).copy(alpha = 0.45f), Color.Transparent),
+                center = Offset(size.width * 0.9f, size.height * 0.9f), radius = size.width * 0.9f
+            ),
+            radius = size.width * 0.9f, center = Offset(size.width * 0.9f, size.height * 0.9f)
+        )
+    }
+    val tint = if (dark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.55f)
+    val shadowColor = if (dark) Color.Black.copy(alpha = 0.5f) else Color(0xFF1B3A66).copy(alpha = 0.28f)
+    val mod = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Modifier.drawBackdrop(
+            backdrop = wallpaper,
+            shape = { shape },
+            effects = {
+                vibrancy()
+                blur(20.dp.toPx())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    lens(20.dp.toPx(), 28.dp.toPx())
+                }
+            },
+            highlight = { Highlight(width = 1.dp, blurRadius = 0.5.dp, alpha = 0.9f) },
+            shadow = { Shadow(radius = 30.dp, color = shadowColor) },
+            onDrawSurface = { drawRect(tint) }
+        )
+    } else {
+        Modifier
+            .shadow(26.dp, shape, clip = false, ambientColor = shadowColor, spotColor = shadowColor)
+            .clip(shape)
+            .background(if (dark) Color(0xFF121B34) else Color(0xFFF7FAFF))
+            .border(1.dp, Color.White.copy(alpha = if (dark) 0.22f else 0.8f), shape)
+    }
+    Column(modifier.fillMaxWidth().then(mod).padding(padding.dp), content = inner)
 }
 
 // ---------------- 主界面 ----------------
 
 @Composable
 private fun App() {
+    val sysDark = isSystemInDarkTheme()
+    SideEffect { LgPalette.dark = sysDark }
     val ctx = LocalContext.current
     val clip = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -384,32 +615,21 @@ private fun App() {
     var qrTarget by remember { mutableStateOf<LinkItem?>(null) }
     var delTarget by remember { mutableStateOf<LinkItem?>(null) }
 
-    Screen {
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp)
-        ) {
-            // 标题
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("直链盒子", color = TEXT_MAIN, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                    Tag("单个文件或文件夹 · 令牌 + 提取码 + 有效期 · IPv4 / IPv6 · 自动测可达性")
-                }
-                Box(
+    val backdrop = rememberLayerBackdrop()
+    Box(Modifier.fillMaxSize()) {
+        // ---------- 内容层：滚动内容画在底图上，供顶栏玻璃采样 ----------
+        Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
+            LiquidBg {
+                Column(
                     Modifier
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(if (LinkHub.running) MINT else WARN)
-                )
-                Spacer(Modifier.width(6.dp))
-                Tag(if (LinkHub.running) "运行中" else "未运行", if (LinkHub.running) MINT else WARN)
-            }
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp)
+                ) {
+                    Spacer(Modifier.height(92.dp))   // 给悬浮玻璃顶栏让位
 
-            Spacer(Modifier.height(14.dp))
-
-            // 服务状态
+                    // 服务状态
             GlassCard {
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -648,9 +868,54 @@ private fun App() {
                 Spacer(Modifier.height(10.dp))
             }
 
-            Spacer(Modifier.height(24.dp))
-            Tag("提示：关掉本页或锁屏不影响，服务跑在前台服务里；在通知栏可以一键停止。")
-            Spacer(Modifier.height(30.dp))
+                    Spacer(Modifier.height(24.dp))
+                    Tag("提示：关掉本页或锁屏不影响，服务跑在前台服务里；在通知栏可以一键停止。")
+                    Spacer(Modifier.height(30.dp))
+                }
+            }
+        }
+
+        // ---------- 浮层：液态玻璃顶栏（品牌角标 + 标题 + 运行状态） ----------
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            GlassTopBar(backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            Brush.linearGradient(
+                                if (isDark) listOf(Color(0xFF6FE3FF), Color(0xFF9B8BFF))
+                                else listOf(Color(0xFF2E9BE0), Color(0xFF6C6BF2))
+                            )
+                        )
+                        .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "链", color = if (isDark) Color(0xFF04101F) else Color.White,
+                        fontSize = 17.sp, fontWeight = FontWeight.Black
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("直链盒子", color = TEXT_MAIN, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Tag("文件 / 文件夹 · IPv4 / IPv6 · 自动测可达性", TEXT_SUB)
+                }
+                Box(
+                    Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(if (LinkHub.running) MINT else WARN)
+                )
+                Spacer(Modifier.width(5.dp))
+                Tag(if (LinkHub.running) "运行中" else "未运行", if (LinkHub.running) MINT else WARN)
+            }
         }
     }
 
@@ -667,67 +932,67 @@ private fun App() {
     }
 
     ttlTarget?.let { item ->
-        AlertDialog(
-            onDismissRequest = { ttlTarget = null },
-            title = { Text("改有效期", color = TEXT_MAIN) },
-            text = {
-                Column {
-                    Text("从此刻重新计算，改完立即生效", color = TEXT_SUB, fontSize = 12.sp)
-                    Spacer(Modifier.height(10.dp))
-                    TTL_NAMES.forEach { (ms, name) ->
-                        Text(
-                            name,
-                            color = TEXT_MAIN,
-                            fontSize = 15.sp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    item.expireAt = if (ms <= 0) 0L else System.currentTimeMillis() + ms
-                                    if (!item.enabled) item.enabled = true
-                                    LinkHub.persist()
-                                    ttlTarget = null
-                                    msg = "有效期已改为 $name" to MINT
-                                    tick++
-                                }
-                                .padding(vertical = 12.dp)
-                        )
+        Dialog(onDismissRequest = { ttlTarget = null }) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.fillMaxWidth()) {
+                Text("改有效期", color = TEXT_MAIN, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Text("从此刻重新计算，改完立即生效", color = TEXT_SUB, fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+                TTL_NAMES.forEach { (ms, name) ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                item.expireAt = if (ms <= 0) 0L else System.currentTimeMillis() + ms
+                                if (!item.enabled) item.enabled = true
+                                LinkHub.persist()
+                                ttlTarget = null
+                                msg = "有效期已改为 $name" to MINT
+                                tick++
+                            }
+                            .padding(vertical = 12.dp, horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(name, color = TEXT_MAIN, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        Text("›", color = TEXT_SUB, fontSize = 18.sp)
                     }
                 }
-            },
-            confirmButton = {},
-            dismissButton = { TextButton(onClick = { ttlTarget = null }) { Text("取消", color = TEXT_SUB) } },
-            containerColor = Color(0xFF141B2C),
-        )
+                Spacer(Modifier.height(10.dp))
+                Btn("取消", modifier = Modifier.fillMaxWidth()) { ttlTarget = null }
+            }
+        }
     }
 
     codeTarget?.let { item ->
         var text by remember { mutableStateOf(item.code) }
-        AlertDialog(
-            onDismissRequest = { codeTarget = null },
-            title = { Text("改提取码", color = TEXT_MAIN) },
-            text = {
-                Column {
-                    Field(text, { text = it }, "4–8 位，留空表示不要", Modifier.fillMaxWidth())
-                    Text("改完旧链接继续有效，但对方要重新输新提取码。", color = TEXT_SUB, fontSize = 11.sp)
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val c = text.trim()
-                    if (c.isNotEmpty() && c.length !in 4..8) {
-                        msg = "提取码请填 4–8 位" to WARN
-                    } else {
-                        item.code = c
-                        LinkHub.persist()
-                        msg = (if (c.isEmpty()) "已取消提取码" else "提取码已改为 $c") to MINT
-                        codeTarget = null
-                        tick++
+        Dialog(onDismissRequest = { codeTarget = null }) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.fillMaxWidth()) {
+                Text("改提取码", color = TEXT_MAIN, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(12.dp))
+                Field(text, { text = it }, "4–8 位，留空表示不要", Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+                Text("改完旧链接继续有效，但对方要重新输新提取码。", color = TEXT_SUB, fontSize = 11.sp)
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Btn("取消", modifier = Modifier.weight(1f)) { codeTarget = null }
+                    Btn("保存", modifier = Modifier.weight(1f), primary = true) {
+                        val c = text.trim()
+                        if (c.isNotEmpty() && c.length !in 4..8) {
+                            msg = "提取码请填 4–8 位" to WARN
+                        } else {
+                            item.code = c
+                            LinkHub.persist()
+                            msg = (if (c.isEmpty()) "已取消提取码" else "提取码已改为 $c") to MINT
+                            codeTarget = null
+                            tick++
+                        }
                     }
-                }) { Text("保存", color = CYAN) }
-            },
-            dismissButton = { TextButton(onClick = { codeTarget = null }) { Text("取消", color = TEXT_SUB) } },
-            containerColor = Color(0xFF141B2C),
-        )
+                }
+            }
+        }
     }
 
     qrTarget?.let { item ->
@@ -735,51 +1000,66 @@ private fun App() {
         val url = (openRows.firstOrNull { probes[it.url]?.ok == true }
             ?: openRows.firstOrNull { it.tag.endsWith("出口") }
             ?: openRows.firstOrNull())?.url
-        AlertDialog(
-            onDismissRequest = { qrTarget = null },
-            title = { Text("扫码下载 · ${item.name}", color = TEXT_MAIN, fontSize = 16.sp) },
-            text = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Dialog(onDismissRequest = { qrTarget = null }) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "扫码下载 · ${item.name}", color = TEXT_MAIN,
+                    fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(12.dp))
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
                     if (url == null) {
                         Text("现在没有可用的地址（启动服务或打开某一路再试）", color = WARN, fontSize = 12.sp)
                     } else {
                         val bmp = remember(url) { qrBitmap(url, 520) }
                         bmp?.let {
-                            Image(
-                                it.asImageBitmap(),
-                                contentDescription = "二维码",
-                                modifier = Modifier.size(240.dp)
-                            )
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(Color.White)
+                                    .padding(10.dp)
+                            ) {
+                                Image(
+                                    it.asImageBitmap(),
+                                    contentDescription = "二维码",
+                                    modifier = Modifier.size(220.dp)
+                                )
+                            }
                         }
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(10.dp))
                         SelectionContainer {
                             Text(url, color = CYAN, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                         }
                     }
                 }
-            },
-            confirmButton = { TextButton(onClick = { qrTarget = null }) { Text("关闭", color = CYAN) } },
-            containerColor = Color(0xFF141B2C),
-        )
+                Spacer(Modifier.height(14.dp))
+                Btn("关闭", modifier = Modifier.fillMaxWidth(), primary = true) { qrTarget = null }
+            }
+        }
     }
 
     delTarget?.let { item ->
-        AlertDialog(
-            onDismissRequest = { delTarget = null },
-            title = { Text("删除直链", color = TEXT_MAIN) },
-            text = { Text("删除后「${item.name}」这条链接立即失效，确定？", color = TEXT_SUB, fontSize = 13.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    LinkHub.server?.remove(item)
-                    LinkHub.persist()
-                    delTarget = null
-                    msg = "已删除" to TEXT_SUB
-                    tick++
-                }) { Text("删除", color = WARN) }
-            },
-            dismissButton = { TextButton(onClick = { delTarget = null }) { Text("取消", color = TEXT_SUB) } },
-            containerColor = Color(0xFF141B2C),
-        )
+        Dialog(onDismissRequest = { delTarget = null }) {
+            DialogBlur()
+            GlassDialogCard(modifier = Modifier.fillMaxWidth()) {
+                Text("删除直链", color = TEXT_MAIN, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Text("删除后「${item.name}」这条链接立即失效，确定？", color = TEXT_SUB, fontSize = 13.sp)
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Btn("取消", modifier = Modifier.weight(1f)) { delTarget = null }
+                    Btn("删除", modifier = Modifier.weight(1f), primary = true) {
+                        LinkHub.server?.remove(item)
+                        LinkHub.persist()
+                        delTarget = null
+                        msg = "已删除" to TEXT_SUB
+                        tick++
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -789,8 +1069,8 @@ private fun DlPanel(records: List<DlRecord>, onClear: () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color.White.copy(alpha = 0.04f))
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (isDark) Color.White.copy(alpha = 0.05f) else Color(0xFF0A1A2E).copy(alpha = 0.04f))
             .padding(10.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1024,15 +1304,8 @@ private fun FilePickerDialog(mode: PickMode, onDismiss: () -> Unit, onPick: (Fil
     }
 
     Dialog(onDismissRequest = onDismiss) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = 620.dp)
-                .clip(RoundedCornerShape(22.dp))
-                .background(Brush.verticalGradient(listOf(Color(0xFF16203A), Color(0xFF0D1424))))
-                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(22.dp))
-                .padding(16.dp)
-        ) {
+        DialogBlur()
+        GlassDialogCard(modifier = Modifier.fillMaxWidth().heightIn(max = 620.dp), padding = 16) {
             Column {
                 Text(
                     if (mode == PickMode.FILE) "选一个文件" else "选一个文件夹",

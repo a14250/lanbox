@@ -12,20 +12,29 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -72,27 +81,21 @@ fun HomeScreen(store: ServerStore, onOpen: (Page) -> Unit) {
     var scanning by remember { mutableStateOf(false) }
     var prefill by remember { mutableStateOf<ServerConfig?>(null) }
 
-    LiquidBackground {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 16.dp)
-                .verticalScroll(rememberScrollState())
-        ) {
-            Spacer(Modifier.height(8.dp))
-            Text("文件盒子", color = GlassText, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("FTP · FTPS · SMB 一体客户端 + 本机共享", color = TextSecondary, fontSize = 11.sp)
-            Spacer(Modifier.height(14.dp))
+    val backdrop = rememberLanGlassBackdrop()
+    Box(Modifier.fillMaxSize()) {
+        // ---------- 内容层：滚动内容画在底图上，供顶栏玻璃采样 ----------
+        Box(Modifier.fillMaxSize().lanBoxSource(backdrop)) {
+            LiquidBackground {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = 16.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Spacer(Modifier.height(142.dp))   // 给悬浮玻璃顶栏让位
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TagChip("🗄 服务器", selected = tab == 0) { tab = 0 }
-                TagChip("📡 我的共享", selected = tab == 1) { tab = 1 }
-                TagChip("⇅ 传输", selected = tab == 2) { tab = 2 }
-            }
-            Spacer(Modifier.height(14.dp))
-
-            when (tab) {
+                    when (tab) {
                 0 -> {
                     // 进入该页时从存储重新读，避免新增/删除后不刷新
                     LaunchedEffect(tab) { if (tab == 0) servers = store.list() }
@@ -189,7 +192,66 @@ fun HomeScreen(store: ServerStore, onOpen: (Page) -> Unit) {
                 1 -> SharePanel(context)
                 else -> TransferPanel()
             }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(26.dp))
+                }
+            }
+        }
+
+        // ---------- 浮层：液态玻璃顶栏（品牌角标 + 标题 + 分段标签） ----------
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            GlassSurface(
+                backdrop = backdrop,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(30.dp)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        if (isDarkGlass) listOf(Color(0xFF6FE3FF), Color(0xFF9B8BFF))
+                                        else listOf(Color(0xFF2E9BE0), Color(0xFF6C6BF2))
+                                    )
+                                )
+                                .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(11.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "盒",
+                                color = if (isDarkGlass) Color(0xFF04101F) else Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Black
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("文件盒子", color = GlassText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "FTP · FTPS · SMB 一体客户端 + 本机共享",
+                                color = TextSecondary, fontSize = 10.sp, maxLines = 1
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    GlassTabBar(
+                        tabs = listOf("🗄 服务器", "📡 我的共享", "⇅ 传输"),
+                        selected = tab,
+                        onSelect = { tab = it }
+                    )
+                }
+            }
         }
     }
 

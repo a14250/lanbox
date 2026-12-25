@@ -152,7 +152,7 @@ class PublicLinkDialog(
         }
 
         listBox.preferredSize = Dimension(620, 340)
-        val scroll = JScrollPane(listBox).apply {
+        val scroll = com.lanbox.win.ui.GlassScrollPane(listBox).apply {
             isOpaque = false
             border = BorderFactory.createEmptyBorder()
             viewport.isOpaque = false
@@ -643,7 +643,7 @@ class PublicLinkDialog(
         area.foreground = TEXT_MAIN
         area.font = java.awt.Font("Microsoft YaHei UI", java.awt.Font.PLAIN, 12)
         area.border = BorderFactory.createEmptyBorder(10, 10, 10, 10)
-        val sp = JScrollPane(area).apply {
+        val sp = com.lanbox.win.ui.GlassScrollPane(area).apply {
             border = BorderFactory.createEmptyBorder()
             viewport.background = INK
             preferredSize = Dimension(560, 300)

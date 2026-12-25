@@ -20,11 +20,14 @@ import com.lanbox.win.net.WebServer
 import com.lanbox.win.net.TransferManager
 import com.lanbox.win.net.TransferStatus
 import com.lanbox.win.net.TransferTask
+import com.lanbox.win.ui.BrandBadge
 import com.lanbox.win.ui.CYAN
 import com.lanbox.win.ui.FieldRow
+import com.lanbox.win.ui.GlassBar
 import com.lanbox.win.ui.GlassButton
 import com.lanbox.win.ui.GlassPanel
 import com.lanbox.win.ui.GlassRoot
+import com.lanbox.win.ui.LanTheme
 import com.lanbox.win.ui.MINT
 import com.lanbox.win.ui.NearbyDevices
 import com.lanbox.win.ui.PermissionSection
@@ -32,8 +35,10 @@ import com.lanbox.win.ui.PublicLinkDialog
 import com.lanbox.win.ui.QrCard
 import com.lanbox.win.ui.TEXT_MAIN
 import com.lanbox.win.ui.TEXT_SUB
+import com.lanbox.win.ui.TRACK_BG
 import com.lanbox.win.ui.WARN
 import com.lanbox.win.ui.label
+import com.lanbox.win.ui.onPrimary
 import com.lanbox.win.ui.link
 import com.lanbox.win.ui.styledCheck
 import com.lanbox.win.ui.uiFont
@@ -365,18 +370,26 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
     }
 
     private fun buildHeader(): JPanel {
-        val header = JPanel(BorderLayout()).apply {
+        // 外层留边距：让玻璃顶栏像一块浮岛浮在壁纸上
+        val outer = JPanel(BorderLayout()).apply {
             isOpaque = false
-            border = BorderFactory.createEmptyBorder(26, 34, 16, 34)
+            border = BorderFactory.createEmptyBorder(18, 30, 6, 30)
         }
-        val titles = JPanel().apply {
+        val bar = GlassBar(corner = 32).apply {
+            border = BorderFactory.createEmptyBorder(12, 16, 12, 16)
+        }
+        val titles = JPanel(BorderLayout(12, 0)).apply {
             isOpaque = false
-            layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            add(label("文件盒子", 30f, TEXT_MAIN, true))
-            add(Box.createVerticalStrut(5))
-            add(label("FTP · FTPS · SMB 一体客户端 + 本机共享（Windows 版）", 13.5f, TEXT_SUB))
+            add(BrandBadge(40), BorderLayout.WEST)
+            add(JPanel().apply {
+                isOpaque = false
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                add(label("文件盒子", 27f, TEXT_MAIN, true))
+                add(Box.createVerticalStrut(3))
+                add(label("FTP · FTPS · SMB 一体客户端 + 本机共享（Windows 版）", 12.5f, TEXT_SUB))
+            }, BorderLayout.CENTER)
         }
-        val tabs = JPanel(FlowLayout(FlowLayout.RIGHT, 12, 6)).apply {
+        val tabs = JPanel(FlowLayout(FlowLayout.RIGHT, 10, 4)).apply {
             isOpaque = false
             add(tabServers)
             add(tabShare)
@@ -386,9 +399,10 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
         tabShare.addActionListener { switchTab(1) }
         tabTransfers.addActionListener { switchTab(2) }
 
-        header.add(titles, BorderLayout.WEST)
-        header.add(tabs, BorderLayout.EAST)
-        return header
+        bar.add(titles, BorderLayout.WEST)
+        bar.add(tabs, BorderLayout.EAST)
+        outer.add(bar, BorderLayout.CENTER)
+        return outer
     }
 
     private var currentTab = 0
@@ -403,9 +417,10 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
                 else -> "transfers"
             }
         )
-        val on = Color(0x06, 0x12, 0x2A)
         listOf(tabServers, tabShare, tabTransfers).forEachIndexed { i, b ->
-            b.foreground = if (i == index) on else TEXT_MAIN
+            // 分段控件：选中的那一段走青紫渐变主按钮样式
+            b.setPrimary(i == index)
+            b.foreground = if (i == index) onPrimary() else TEXT_MAIN
             b.repaint()
         }
         if (index == 1) sharePanel?.refreshStatus()
@@ -432,7 +447,7 @@ class MainFrame : JFrame("文件盒子 — 局域网文件共享") {
             isOpaque = false
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
         }
-        val scroll = JScrollPane(serversBox).apply {
+        val scroll = com.lanbox.win.ui.GlassScrollPane(serversBox).apply {
             isOpaque = false
             border = BorderFactory.createEmptyBorder()
             viewport.isOpaque = false
@@ -796,7 +811,7 @@ class BrowsePanel(private val cfg: ServerConfig, private val frame: MainFrame) :
             isOpaque = false
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
         }
-        scroll = JScrollPane(listBox).apply {
+        scroll = com.lanbox.win.ui.GlassScrollPane(listBox).apply {
             isOpaque = false
             border = BorderFactory.createEmptyBorder()
             viewport.isOpaque = false
@@ -1145,7 +1160,7 @@ private class TipBox(lines: List<String>) : JPanel() {
         isOpaque = false
         layout = BoxLayout(this, BoxLayout.Y_AXIS)
         border = BorderFactory.createEmptyBorder(14, 16, 14, 16)
-        add(label("小贴士", 12.5f, Color(150, 220, 255), true))
+        add(label("小贴士", 12.5f, CYAN, true))
         add(Box.createVerticalStrut(6))
         lines.forEach { l ->
             add(label("· " + l, 12f, TEXT_SUB))
@@ -1158,9 +1173,9 @@ private class TipBox(lines: List<String>) : JPanel() {
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
         val w = width.toFloat(); val h = height.toFloat()
         val shape = RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 16f, 16f)
-        g2.color = Color(120, 200, 255, 22)
+        g2.color = Color(CYAN.red, CYAN.green, CYAN.blue, if (LanTheme.dark) 22 else 18)
         g2.fill(shape)
-        g2.color = Color(170, 225, 255, 60)
+        g2.color = Color(CYAN.red, CYAN.green, CYAN.blue, if (LanTheme.dark) 60 else 96)
         g2.stroke = BasicStroke(1f)
         g2.draw(shape)
         g2.dispose()
@@ -1419,14 +1434,14 @@ class SharePanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
 
         // 两栏按比例拉伸：整个窗口高度都用上
         val row = JPanel(GridBagLayout()).apply { isOpaque = false }
-        val formScroll = JScrollPane(form).apply {
+        val formScroll = com.lanbox.win.ui.GlassScrollPane(form).apply {
             isOpaque = false
             border = BorderFactory.createEmptyBorder()
             viewport.isOpaque = false
             horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_NEVER
             verticalScrollBar.unitIncrement = 18
         }
-        val rightScroll = JScrollPane(right).apply {
+        val rightScroll = com.lanbox.win.ui.GlassScrollPane(right).apply {
             isOpaque = false
             border = BorderFactory.createEmptyBorder()
             viewport.isOpaque = false
@@ -1972,7 +1987,7 @@ class TransfersPanel(private val frame: MainFrame) : JPanel(BorderLayout()) {
             isOpaque = false
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
         }
-        scroll = JScrollPane(listBox).apply {
+        scroll = com.lanbox.win.ui.GlassScrollPane(listBox).apply {
             isOpaque = false
             border = BorderFactory.createEmptyBorder()
             viewport.isOpaque = false
@@ -2038,7 +2053,7 @@ private class TransferRow(private val task: TransferTask, private val manager: T
         isOpaque = false
         isBorderPainted = false
         foreground = MINT
-        background = Color(0x33FFFFFF)
+        background = TRACK_BG
         preferredSize = Dimension(320, 8)
         maximumSize = Dimension(Int.MAX_VALUE, 8)
         minimumSize = Dimension(40, 8)

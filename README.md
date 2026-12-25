@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-2ea44f)
 ![Kotlin](https://img.shields.io/badge/Kotlin-1.9.24-7F52FF)
 
-> Windows 端 v3.7.6，Android 端 v2.9.2，直链盒子 v1.5。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
+> Windows 端 v3.8.0，Android 端 v3.0.0，直链盒子 v1.6.0。两端共用一套协议实现思路，配置与传输记录都只保存在本机，密码不落明文。
 
 ---
 
@@ -25,7 +25,7 @@
 </tr>
 </table>
 
-界面为深色玻璃拟态（毛玻璃卡片 + 青色 / 紫色渐变强调色），按钮按下有即时的缩放反馈；跟系统深浅色自动适配。
+界面已重做为液态玻璃（Liquid Glass）风格：悬浮的顶栏 / 标签条 / 弹窗走真实背景模糊 + 折射 + 镜面高光 + 落影，内容区是实心材质渐变卡 + 胶囊按钮（按下内缩回弹）；跟系统深浅色自动适配。
 
 ---
 
@@ -178,9 +178,9 @@ gradle assembleRelease
 
 | 平台 | 版本 | 安装包 |
 | --- | --- | --- |
-| Windows | v3.7.6 | [LanBox-Windows-v3.7.6-exe-x64.zip](../../releases/download/windows-v3.7.6/LanBox-Windows-v3.7.6-exe-x64.zip) |
-| Android · 直链盒子 | v1.5 | [LinkBox-Android-v1.5.apk](../../releases/download/android-link-v1.5/LinkBox-Android-v1.5.apk) |
-| Android · 文件盒子 | v2.9.2 | [LanBox-Android-v2.9.2.apk](../../releases/download/android-v2.9.2/LanBox-Android-v2.9.2.apk) |
+| Windows | v3.8.0 | [LanBox-Windows-v3.8.0-exe-x64.zip](../../releases/download/windows-v3.8.0/LanBox-Windows-v3.8.0-exe-x64.zip) |
+| Android · 直链盒子 | v1.6.0 | [LinkBox-Android-v1.6.0.apk](../../releases/download/android-link-v1.6.0/LinkBox-Android-v1.6.0.apk) |
+| Android · 文件盒子 | v3.0.0 | [LanBox-Android-v3.0.0.apk](../../releases/download/android-v3.0.0/LanBox-Android-v3.0.0.apk) |
 
 - Windows：免安装，解压后运行 `文件盒子.exe`，内置运行时，支持 Windows 10 / 11
 - Android：`minSdk 31`，Android 12 及以上

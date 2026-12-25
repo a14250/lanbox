@@ -1,6 +1,37 @@
 # 变更记录
 
-版本号规则：Windows 端 `3.x`、Android 端 `2.x`，直链盒子 `1.x`，功能同步迭代但分开编号。
+版本号规则：Windows 端 `3.x`、Android 端 `3.x`，直链盒子 `1.x`，功能同步迭代但分开编号。
+
+## Windows v3.8.0
+
+**全局重做液态玻璃界面（Liquid Glass），三端同款设计语言**
+
+- 顶栏改成悬浮玻璃条：实时采样壁纸并模糊出磨砂质感，带镜面高光、圆角高光边和外投影；左侧品牌角标「盒」+ 标题，右侧三段式胶囊标签（选中段为青紫渐变主按钮）
+- 卡片改材质渐变卡（顶部高光 + 高光描边 + 落影）；按钮改胶囊形，按下内缩回弹，主按钮带光晕
+- 输入框自绘：实底下沉感 + 聚焦青色描边与柔光；弹窗改成独立模糊玻璃卡片（自带柔光底 + 高光 + 落影）
+- 滚动条改成细条半透明滑块（`GlassScrollPane` 显式接管 UI，圆角、悬停加亮），不再露出系统白底滚动条
+- 背景壁纸升级：深 / 浅两套渐变 + 3 团缓慢漂移的柔光；自动跟随 Windows 深浅色主题（读 `AppsUseLightTheme`，重启应用生效）
+- 修复：顶部三个标签一直只有「服务器」高亮（选中标签才是青紫渐变）；修正「小贴士」与传输进度条在浅色主题下的对比度
+- 构建：Windows v3.8.0 绿色包（`LanBox-Windows-v3.8.0-exe-x64.zip`），`app-version 3.8.0`
+
+## 文件盒子 Android v3.0.0（versionCode 15）
+
+**全局重做液态玻璃界面（Liquid Glass），与 Windows v3.8.0 同款设计语言**
+
+- 接入 Kyant Backdrop（`io.github.kyant0:backdrop:1.0.6` + `shapes:1.2.0`）：悬浮顶栏、分段标签条、弹窗卡片走真实背景模糊 + 折射（blur / lens / vibrancy）+ 镜面高光 + 落影；内容卡片仍为实心材质渐变卡，保证可读
+- 系统不支持或拿不到 backdrop 时退化为高不透明磨砂（深色 86% / 浅色 92%）；弹窗自带一张壁纸底做 Backdrop（独立窗口采不到页面图层）
+- `Theme` / `Glass` 设计系统重写，新增深 / 浅双色板并跟随系统深色模式；`HomeScreen` / `BrowseScreen` / `TransferScreen` 全部按新规范重排（胶囊按钮按下内缩回弹、≥48dp 点击区、背景壁纸柔光漂移）
+- 构建工具链升级：AGP 8.13.2 / Kotlin 2.2.10（Compose Compiler 插件）/ compileSdk 36 / Compose BOM 2025.11.00
+- 构建：`versionCode 15` / `versionName 3.0.0`（`LanBox-Android-v3.0.0.apk`，minSdk 31）
+
+## 直链盒子 Android v1.6.0（versionCode 7）
+
+**全局重做液态玻璃界面（Liquid Glass），功能与判定逻辑不变**
+
+- `MainActivity` 单文件界面重写：新增液动渐变背景（`LiquidBg`）与深 / 浅双色板，跟随系统深色模式；悬浮顶栏 / 弹窗卡片接入 Backdrop 的 blur + lens + vibrancy + 高光 + 投影
+- 新增 `res/values-night/themes.xml`（夜色窗底、透明状态栏 / 导航栏）；地址卡片、开关、复制分享、二维码弹窗按新规范重排，地址可达性仍为绿「可达」/ 红「不可达」
+- 构建工具链升级：AGP 8.13.2 / Kotlin 2.2.10（Compose Compiler 插件）/ compileSdk 36 / Compose BOM 2025.11.00
+- 构建：`versionCode 7` / `versionName 1.6.0`（`LinkBox-Android-v1.6.0.apk`）
 
 ## Windows v3.7.6
 
